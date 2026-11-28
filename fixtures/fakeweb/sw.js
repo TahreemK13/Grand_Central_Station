@@ -10,7 +10,7 @@
  * Bump VERSION whenever you change any file in FILES, so phones pick it up.
  * (tools/build_site.py stamps it with a hash of those files, so a built copy needs no bump.)
  */
-const VERSION = "v4-f1f47619";
+const VERSION = "v4-396971fb";
 const SHELL = "riziki-shell-" + VERSION;
 const DATA = "riziki-data";
 const TILES = "riziki-tiles";
