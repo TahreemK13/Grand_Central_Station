@@ -1,0 +1,12 @@
+{
+ "riziki_lock": 1,
+ "kdf": "PBKDF2-SHA256",
+ "iter": 600000,
+ "salt": "jf0FSP5u8nsJhBrT2T6b2w==",
+ "check": {
+  "riziki_locked": 1,
+  "z": 0,
+  "iv": "ei5SqpL4EGvp6jk8",
+  "data": "oJmkLgVETb/QGGK1ZQ+N+NSzSChdJA=="
+ }
+}
