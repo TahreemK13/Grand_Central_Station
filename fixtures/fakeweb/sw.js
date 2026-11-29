@@ -10,7 +10,7 @@
  * Bump VERSION whenever you change any file in FILES, so phones pick it up.
  * (tools/build_site.py stamps it with a hash of those files, so a built copy needs no bump.)
  */
-const VERSION = "v9-313b4d63";
+const VERSION = "v9-7cfdfca0";
 const SHELL = "riziki-shell-" + VERSION;
 const DATA = "riziki-data";
 const TILES = "riziki-tiles";
@@ -27,8 +27,11 @@ const FILES = [
 ];
 const TILE_HOSTS = /(^|\.)(tile\.openstreetmap\.org|basemaps\.cartocdn\.com)$/;
 
+// cache: "reload": a new version is fetched from the site itself, never from the browser's
+// own short-term copy (GitHub Pages lets browsers keep files for 10 minutes).
 self.addEventListener("install", (e) => {
-  e.waitUntil(caches.open(SHELL).then((c) => c.addAll(FILES)).then(() => self.skipWaiting()));
+  e.waitUntil(caches.open(SHELL).then((c) => c.addAll(FILES.map((f) => new Request(f, { cache: "reload" }))))
+    .then(() => self.skipWaiting()));
 });
 
 self.addEventListener("activate", (e) => {
@@ -113,7 +116,7 @@ async function trim(cache) {
 async function staleWhileRevalidate(req) {
   const cache = await caches.open(SHELL);
   const hit = await cache.match(req, { ignoreSearch: true });
-  const fresh = fetch(req)
+  const fresh = fetch(req, { cache: "no-cache" })      // ask the site whether it changed
     .then((res) => { if (saveable(res)) cache.put(req, res.clone()); return res; })
     .catch(() => null);
   return hit || (await fresh) || Response.error();

@@ -1225,6 +1225,7 @@
     const b = $("banner");
     let msg = "";
     if (state.signedOut) msg = `Your sign-in has expired. Anything you asked for is saved. <button data-b="signin">Sign in again</button>`;
+    else if (state.updated) msg = `This map has been updated. <button data-b="signin">Load the new version</button>`;
     else if (DEMO) msg = "DEMO: scans and tree-height runs you ask for here are simulated. Don't send anyone based on them.";
     b.innerHTML = msg;
     b.hidden = !msg;
@@ -2278,7 +2279,12 @@
       if (h) selectFrame(h.frame, h.season, h.compare);
     });
 
-    try { navigator.serviceWorker.register("sw.js").catch(() => { /* still works online */ }); } catch (e) { /* no service worker here */ }
+    try {
+      // A new version of the page takes over in the background; say so, so nobody keeps using the old one.
+      const had = !!navigator.serviceWorker.controller;
+      navigator.serviceWorker.addEventListener("controllerchange", () => { if (had) { state.updated = true; setBanner(); } });
+      navigator.serviceWorker.register("sw.js").catch(() => { /* still works online */ });
+    } catch (e) { /* no service worker here */ }
   }
 
   // Exposed for testing in the browser console only.
