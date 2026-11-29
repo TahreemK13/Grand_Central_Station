@@ -5,11 +5,11 @@ window.RIZIKI_CONFIG = {
 
   // The API on the same site (functions/api/: scan, height, progress, chm): set to "/api".
   // Leave empty for DEMO mode: scan and tree-height requests are simulated in the browser.
-  API_URL: "",
+  API_URL: "github",
 
   // true: show the stored maps only. No scan or tree-height buttons, no DEMO banner.
   // For a plain static host such as GitHub Pages. tools/build_site.py sets this.
-  VIEW_ONLY: true,
+  VIEW_ONLY: false,
 
   // true: data/ is encrypted and the page asks for the password (data/lock.json).
   // Set by tools/build_site.py; don't set it by hand.

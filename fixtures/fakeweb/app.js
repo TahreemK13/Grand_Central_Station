@@ -398,17 +398,21 @@
   let pendingWant = null;                    // a link to a drawn area, opened once the index arrives
   const bases = {};                          // background maps: local names (OpenStreetMap), English (CARTO, with a key)
   let names = "local", namesBtn, kenyaZoom = 6, kenyaLine, worldLines, worldAsked = false, baseTimer = 0;
-  let sheetH = 0, shiftLat = null, firstFit = false;
+  let sheetH = 0, shiftLat = null, firstFit = false, calm = false;
 
   function initMap() {
-    const calm = !!window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+    calm = !!window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
     map = L.map("map", {
       preferCanvas: true, minZoom: 2, maxZoom: C.BASEMAP.maxZoom,
+      zoomSnap: 0.5,                         // whole and half levels: map pictures are never stretched, only shrunk
       scrollWheelZoom: false,                // smoothWheel() does wheel and trackpad zoom
-      zoomAnimation: !calm, fadeAnimation: !calm && !L.Browser.mobile,   // tiles pop in on phones: less work
+      zoomAnimation: !calm, fadeAnimation: false,   // a map picture shows the moment it arrives
+      doubleClickZoom: false,                // a tap steps to the next benchmark (jump); see onMapClick
     });
-    // updateWhenZooming false: during a pinch the map waits until the fingers stop before fetching tiles.
-    const tiles = { maxZoom: C.BASEMAP.maxZoom, crossOrigin: "anonymous", updateWhenZooming: false };
+    map.zoomIn = function () { jump(1); return this; };      // the + and − buttons step between benchmarks
+    map.zoomOut = function () { jump(-1); return this; };
+    // On a phone, a pinch waits until the fingers stop before fetching map pictures (less data).
+    const tiles = { maxZoom: C.BASEMAP.maxZoom, crossOrigin: "anonymous", updateWhenZooming: !L.Browser.mobile };
     bases.local = L.tileLayer(C.BASEMAP.url, { ...tiles, attribution: C.BASEMAP.attribution,
       ...(C.BASEMAP.maxNativeZoom ? { maxNativeZoom: C.BASEMAP.maxNativeZoom } : {}) });
     if (C.CARTO_KEY) {
@@ -441,6 +445,27 @@
       },
     });
     map.addControl(new Locate());
+    const Pin = L.Control.extend({
+      options: { position: "topleft" },
+      onAdd() {
+        pinBtn = L.DomUtil.create("button", "map-btn leaflet-bar");
+        pinBtn.type = "button";
+        L.DomEvent.disableClickPropagation(pinBtn);
+        pinBtn.addEventListener("click", pinAction);
+        return pinBtn;
+      },
+    });
+    map.addControl(new Pin());
+    map.on("contextmenu", (e) => { if (!drawing) dropPin(e.latlng); });   // press and hold, or right-click: pin that spot
+    map.on("popupopen", (e) => {
+      e.popup.getElement()?.querySelector("[data-pin]")?.addEventListener("click", () => {
+        pin = null;
+        store.del("pin");
+        map.closePopup();
+        drawPin();
+        toast("Pin removed.");
+      });
+    });
     const Lidar = L.Control.extend({
       options: { position: "topleft" },
       onAdd() {
@@ -471,6 +496,23 @@
       map.addControl(new Names());
     }
     L.control.scale({ imperial: false, maxWidth: 120, updateWhenIdle: true }).addTo(map);
+    const See = L.Control.extend({
+      options: { position: "topright" },
+      onAdd() {
+        seeBox = L.DomUtil.create("label", "map-btn leaflet-bar see");
+        seeBox.innerHTML = `Prosopis layer <input type="range" min="10" max="100" step="5" aria-label="How solid the Prosopis layer is">`;
+        seeBox.hidden = true;
+        L.DomEvent.disableClickPropagation(seeBox);
+        L.DomEvent.disableScrollPropagation(seeBox);
+        seeBox.querySelector("input").addEventListener("input", (e) => {
+          seeK = Math.max(0.1, Number(e.target.value) / 100 / seeBase(map.getZoom()));
+          store.set("seeK", seeK);
+          if (gridImage) gridImage.setOpacity(Math.min(1, seeBase(map.getZoom()) * seeK));
+        });
+        return seeBox;
+      },
+    });
+    map.addControl(new See());
     smoothWheel();
     map.on("popupopen", (e) => {
       const b = e.popup.getElement()?.querySelector("[data-lidar]");
@@ -502,19 +544,25 @@
     if (v) map.setView([v.lat, v.lon], v.z);
     else { map.fitBounds([[R.south, R.west], [R.north, R.east]]); firstFit = true; }
     fitLook();
-    loadOutline("kenya").then((p) => {
-      if (!p) return;
-      kenyaLine = L.polygon(p, { pane: "outline", interactive: false, color: KENYA_COLOUR, weight: 2.5, fillColor: KENYA_COLOUR, fillOpacity: 0 });
+    drawPin();
+    getGeo("kenya").then((d) => {
+      if (!d) return;
+      kenyaLine = L.polygon(decode(d.polygons), { ...BENCH, fill: true, fillColor: KENYA_COLOUR, fillOpacity: 0 });
       zoomLook(map.getZoom());
+      setTimeout(() => getGeo("counties"), 2500);      // the next benchmark, ready before it's needed
     });
 
     map.on("moveend", () => {
       const c = map.getCenter();
       store.set("view", { lat: c.lat, lon: c.lng, z: map.getZoom() });
+      showBenchmark();
       drawFrames();
     });
+    map.on("dblclick", (e) => {                           // close in, a double-click still zooms one level
+      if (!drawing && map.getZoom() >= C.MIN_FRAME_ZOOM) map.setZoomAround(e.containerPoint, map.getZoom() + 1);
+    });
     map.on("zoomanim", (e) => zoomLook(e.zoom));     // start fading as the zoom starts
-    map.on("zoomend", () => { keepKenyaInView(); zoomLook(map.getZoom()); });
+    map.on("zoomend", () => { keepKenyaInView(); zoomLook(map.getZoom()); seeThrough(); });
     map.on("resize", () => { sheetH = -1000; syncSheet(); });
     map.on("click", onMapClick);
   }
@@ -530,7 +578,7 @@
   // the map pictures fade; from the third step they stop loading, and thin country lines keep you oriented.
   // The notes come from config.js (ZOOM_OUT_NOTES).
   function fitLook() {
-    kenyaZoom = map.getBoundsZoom(KENYA_BOX, false, L.point(0, Math.max(0, sheetH)));   // above the sheet on a phone
+    kenyaZoom = fitZoom(KENYA_BOX.flat());               // all of Kenya, above the sheet on a phone
     map.setMinZoom(Math.max(2, Math.ceil(Math.log2(map.getSize().x / 256))));   // never wider than one world
     keepKenyaInView();
     zoomLook(map.getZoom());
@@ -547,8 +595,11 @@
     map.setMaxBounds([[R.south - 4 - d, R.west - 4], [R.north + 4 - d, R.east + 4]]);
   }
 
+  // Whole steps out from the zoom that shows all of Kenya (0 there, negative when closer).
+  const stepsOut = (z = map.getZoom()) => Math.floor(kenyaZoom - z + 0.01);
+
   function zoomLook(z) {
-    const out = kenyaZoom - Math.round(z);              // steps out from all of Kenya
+    const out = stepsOut(z);
     map.getPane("tilePane").style.opacity = out <= 0 ? 1 : out === 1 ? 0.6 : out === 2 ? 0.3 : 0;
     clearTimeout(baseTimer);
     if (out >= 3) baseTimer = setTimeout(updateBase, 450);   // after the fade: stop fetching tiles
@@ -559,8 +610,8 @@
     }
     if (out >= 2 && !worldAsked) {
       worldAsked = true;
-      loadOutline("world").then((p) => {
-        if (p) worldLines = L.polygon(p, { pane: "outline", interactive: false, color: "#8c8d89", weight: 0.8, opacity: 0.8, fill: false });
+      getGeo("world").then((d) => {
+        if (d) worldLines = L.polygon(decode(d.polygons), { ...BENCH, color: "#8c8d89", weight: 0.8, opacity: 0.8 });
         zoomLook(map.getZoom());
       });
     }
@@ -569,7 +620,7 @@
 
   // The background map for the names chosen, or none when zoomed far out.
   function updateBase() {
-    const want = kenyaZoom - map.getZoom() >= 3 ? null : bases[names];
+    const want = stepsOut() >= 3 ? null : bases[names];
     for (const l of Object.values(bases)) if (l !== want) l.remove();
     if (want) want.addTo(map);
     if (namesBtn) namesBtn.textContent = names === "en" ? "Names: English" : "Names: local";
@@ -578,63 +629,176 @@
   function zoomNote() {
     const notes = C.ZOOM_OUT_NOTES || [];
     let note = "";
-    for (let i = 0; i < Math.min(kenyaZoom - map.getZoom(), notes.length); i++) note = notes[i] || note;
+    for (let i = 0; i < Math.min(stepsOut(), notes.length); i++) note = notes[i] || note;
     return note;
   }
 
-  // Outlines are stored flat ([lat, lon, lat, lon, ...] per ring) to keep the files small.
-  async function loadOutline(name) {
-    try {
-      const d = await (await fetch(`geo/${name}.json`)).json();
-      return d.polygons.map((p) => p.map((ring) => {
-        const out = [];
-        for (let i = 0; i < ring.length; i += 2) out.push([ring[i], ring[i + 1]]);
-        return out;
-      }));
-    } catch (e) {
-      return null;                                     // offline the first time: no outline, nothing else breaks
+  // Outlines and boundaries (dashboard/geo/), fetched once each. Rings are stored flat,
+  // [lat, lon, lat, lon, ...], to keep the files small.
+  const BENCH = { pane: "outline", interactive: false, color: KENYA_COLOUR, weight: 2.5, fill: false };
+  const geo = {};
+  function getGeo(name) {
+    return geo[name] || (geo[name] = fetch(`geo/${name}.json`).then((r) => r.json())
+      .catch(() => { delete geo[name]; return null; }));    // offline the first time: no outline, nothing breaks
+  }
+  const decode = (polygons) => polygons.map((p) => p.map((ring) => {
+    const out = [];
+    for (let i = 0; i < ring.length; i += 2) out.push([ring[i], ring[i + 1]]);
+    return out;
+  }));
+
+  // ---- benchmarks going in: the county, then the sub-county, under the middle of the map
+  // Each gets the Kenya colour and its name at the top of the map. Counties are geoBoundaries ADM1;
+  // sub-counties ADM2 (the 290 constituencies), one small file per county, fetched for the county you're in.
+  const units = {};                                      // "counties" or a county's slug -> [{name, bounds, rings}]
+  let benchShown = "", benchLayers = [];
+  async function unitsOf(name, file) {
+    if (!units[name]) {
+      const d = await getGeo(file);
+      if (d && !units[name]) units[name] = (d.counties || d.subcounties).map((u) => ({ ...u, rings: decode(u.polygons) }));
+    }
+    return units[name];
+  }
+  const unitAt = (list, ll) => (list || []).find(({ bounds: [s, w, n, e], rings }) =>
+    ll.lat >= s && ll.lat <= n && ll.lng >= w && ll.lng <= e &&
+    rings.some(([outer, ...holes]) => insidePolygon(ll.lat, ll.lng, outer) && !holes.some((h) => insidePolygon(ll.lat, ll.lng, h))));
+  const boundsOf = ([s, w, n, e]) => [[s, w], [n, e]];
+  const fitPad = () => ({ paddingTopLeft: [20, 20], paddingBottomRight: [20, 20 + Math.max(0, sheetH)] });
+  const fitZoom = (b) => map.getBoundsZoom(boundsOf(b), false, L.point(40, 40 + Math.max(0, sheetH)));
+  // The middle of the part of the map you can see (on a phone, above the sheet), and the map centre
+  // that puts a place there at zoom z.
+  const viewCentre = () => map.containerPointToLatLng(L.point(map.getSize().x / 2, (map.getSize().y - Math.max(0, sheetH)) / 2));
+  const centreFor = (ll, z) => map.unproject(map.project(ll, z).add([0, Math.max(0, sheetH) / 2]), z);
+
+  // Which benchmark this zoom and place show: Kenya, the county (up to the zoom that fits it), then the
+  // sub-county (up to a level past the zoom that fits it); null closer in, where the squares take over.
+  function benchmark(z = map.getZoom(), at = viewCentre()) {
+    if (stepsOut(z) >= 0) return { level: "kenya" };
+    const county = unitAt(units.counties, at);
+    if (!county) return null;
+    const subs = units[county.slug], sub = unitAt(subs, at);
+    if (z <= fitZoom(county.bounds) + 0.25 || (!subs && z < C.MIN_FRAME_ZOOM)) return { level: "county", county };
+    if (sub && z <= fitZoom(sub.bounds) + 1) return { level: "sub", county, sub };
+    return null;
+  }
+
+  function benchLabel() {
+    const b = benchmark();
+    return !b || b.level === "kenya" ? "" : b.sub ? `${b.sub.name} · ${b.county.name} County` : `${b.county.name} County`;
+  }
+
+  function showBenchmark() {
+    const redraw = (u) => u && (showBenchmark(), drawFrames());
+    if (stepsOut() < 0) {                                       // fetch what the next steps in will need
+      if (!units.counties) unitsOf("counties", "counties").then(redraw);
+      const c = unitAt(units.counties, viewCentre());
+      if (c && !units[c.slug]) unitsOf(c.slug, `sub/${c.slug}`).then(redraw);
+    }
+    const b = benchmark();
+    const key = b && b.level !== "kenya" ? `${b.county.slug}/${b.sub?.name || ""}` : "";
+    if (key === benchShown) return;
+    benchShown = key;
+    benchLayers.forEach((l) => l.remove());
+    benchLayers = [];
+    if (!key) return;
+    const line = (u, style) => u.line || (u.line = L.polygon(u.rings, { ...BENCH, ...style }));
+    const credit = { attribution: 'Sub-counties &copy; IEBC, OCHA ROSEA (<a href="https://www.geoboundaries.org">geoBoundaries</a>, CC BY 3.0 IGO)' };
+    benchLayers = b.sub ? [line(b.county, {}), line(b.sub, credit)] : [line(b.county, {})];
+    if (b.sub) b.county.line.setStyle({ weight: 1.2, opacity: 0.6 });
+    else b.county.line.setStyle({ weight: 2.5, opacity: 1 });
+    benchLayers.forEach((l) => l.addTo(map));
+  }
+
+  // + / − and a tap on the map step between the benchmarks: all of Kenya, the county, the sub-county,
+  // then the squares. Each step is one move, so the map pictures load once, at the stop.
+  let jumping = false;                                         // a step is on its way: the next one waits for it
+  async function jump(dir, at = viewCentre(), tried = false) {
+    if (map._animatingZoom || jumping) return map.once("moveend", () => jump(dir, at, tried));
+    const z = map.getZoom(), county = unitAt(units.counties, at);
+    if (!tried && stepsOut(z) <= 0 && (!units.counties || (county && !units[county.slug]))) {
+      await unitsOf("counties", "counties");                     // the stops need the boundaries
+      const c = unitAt(units.counties, at);
+      if (c) await unitsOf(c.slug, `sub/${c.slug}`);
+      return jump(dir, at, true);
+    }
+    const sub = county && unitAt(units[county.slug], at);
+    const stops = [{ z: kenyaZoom, b: KENYA_BOX.flat() }];
+    if (county) stops.push({ z: fitZoom(county.bounds), b: county.bounds });
+    if (sub) stops.push({ z: fitZoom(sub.bounds), b: sub.bounds });
+    const squares = C.MIN_FRAME_ZOOM + 1;                       // where the squares are big enough to tap
+    if (stops.every((t) => Math.abs(t.z - squares) >= 0.75)) stops.push({ z: squares });
+    stops.sort((a, b) => a.z - b.z);
+    const next = dir > 0 ? stops.find((t) => t.z > z + 0.25) : stops.reverse().find((t) => t.z < z - 0.25);
+    jumping = true;
+    map.once("moveend", () => { jumping = false; });
+    setTimeout(() => { jumping = false; }, 1500);               // in case the step didn't move the map
+    if (!next || (dir < 0 && stepsOut(z) >= 0)) map.setZoom(z + dir);    // past the last stop: one level
+    else if (next.b) map.fitBounds(boundsOf(next.b), fitPad());
+    else map.setView(centreFor(at, next.z), next.z);
+  }
+
+  // ---- the Prosopis picture: solid when zoomed out, more see-through closer in (where the ground matters),
+  // and the slider on the map scales that for the viewer (kept on this device).
+  let seeBox = null, seeK = Number(store.get("seeK", 1)) || 1;
+  const seeBase = (z) => Math.max(0.45, Math.min(1, 1 - (z - 12) * 0.14));
+  function seeThrough() {
+    const z = map.getZoom(), o = Math.min(1, seeBase(z) * seeK);
+    if (gridImage) gridImage.setOpacity(o);
+    if (seeBox) {
+      seeBox.hidden = !gridImage || z < 12;
+      seeBox.querySelector("input").value = Math.round(o * 100);
     }
   }
 
   // ---- wheel and trackpad zoom
-  // Leaflet's own wheel zoom jumps a whole level at a time and ignores input while each jump animates,
-  // which feels clunky on a trackpad. This moves the map frame by frame the way pinching on a phone does
-  // (Leaflet's pinch path, so tiles are only stretched until the end), then settles on a whole level so
-  // the map pictures stay sharp.
+  // Leaflet's own wheel zoom jumps a level at a time and ignores input while each jump animates, which
+  // feels clunky on a trackpad. Here the map follows the fingers frame by frame, the way pinching on a
+  // phone does (Leaflet's pinch path: pictures are only stretched until the end). A wheel click glides.
+  // When the input stops, the map glides to the nearest half level and loads the pictures for it.
+  // Input is never dropped: touching the trackpad again just carries on from where the map is.
   function smoothWheel() {
-    let goal = null, from = 0, at = null, frame = 0, idle = 0;
+    let goal = null, from = 0, at = null, frame = 0, idle = 0, settling = false;
     const around = (z) => {                            // the centre that keeps the point under the pointer still
       const half = map.getSize().divideBy(2);
       return map.containerPointToLatLng(half.add(at.subtract(half).multiplyBy(1 - 1 / map.getZoomScale(z))));
     };
+    const finish = () => {                             // as Leaflet ends a zoom: pictures for this level, then zoomend
+      const z = goal, c = around(z);
+      goal = null;
+      settling = false;
+      map._move(c, z, undefined, true);
+      map.fire("zoom").fire("move")._moveEnd(true);
+    };
     const step = () => {
-      const z0 = map.getZoom(), z = z0 + (goal - z0) * 0.35;
+      const z0 = map.getZoom(), gap = goal - z0;
+      if (Math.abs(gap) < 0.004) { if (settling) finish(); return; }
+      const z = calm || (!settling && Math.abs(gap) < 0.3) ? goal : z0 + gap * 0.35;
       map._move(around(z), z, { pinch: true, round: false });
-      if (Math.abs(goal - z) > 0.01) frame = requestAnimationFrame(step);
+      frame = requestAnimationFrame(step);
     };
     const settle = () => {
+      let z = map._limitZoom(goal);                    // nearest half level
+      if (z === from && Math.abs(goal - from) > 0.1) z = map._limitZoom(from + Math.sign(goal - from) * 0.5);   // a nudge still moves
+      goal = z;
+      settling = true;
       cancelAnimationFrame(frame);
-      let z = Math.round(goal);
-      if (z === from && Math.abs(goal - from) > 0.1) z = from + Math.sign(goal - from);    // a small nudge still moves a level
-      z = map._limitZoom(z);
-      goal = null;
-      if (map._zoomAnimated && map.getZoom() !== z) map._animateZoom(around(z), z, true, map.options.zoomSnap);
-      else map._resetView(around(z), z);
+      frame = requestAnimationFrame(step);
     };
     map.getContainer().addEventListener("wheel", (e) => {
       e.preventDefault();
-      if (map._animatingZoom) return;                  // settling: ignore for a moment, as a phone does
+      if (map._animatingZoom) return;                  // a button or double-click zoom is animating
       if (goal === null) {
         map._stop();
         from = goal = map.getZoom();
         map._moveStart(true, false);
       }
+      settling = false;
       at = map.mouseEventToContainerPoint(e);
       goal = Math.max(map.getMinZoom(), Math.min(map.getMaxZoom(), goal + wheelZoom(e)));
       cancelAnimationFrame(frame);
       frame = requestAnimationFrame(step);
       clearTimeout(idle);
-      idle = setTimeout(settle, 160);
+      idle = setTimeout(settle, 90);
     }, { passive: false });
   }
 
@@ -657,7 +821,7 @@
     if (Math.abs(h - sheetH) < 24) return;
     sheetH = h;
     if (firstFit && h && $("panel-body").firstChild) {     // first visit on a phone: all of Kenya above the sheet
-      map.fitBounds(KENYA_BOX, { paddingBottomRight: [0, h], animate: false });
+      map.fitBounds(KENYA_BOX, { ...fitPad(), animate: false });
       firstFit = false;
     }
     fitLook();
@@ -686,7 +850,8 @@
           count++;
         }
       }
-      hint(state.sel ? "" : "Tap a square to choose it");
+      const label = benchLabel();
+      hint(label || (state.sel ? "" : "Tap a square to choose it"), !!label);
     } else {
       for (const [id, f] of Object.entries(frames)) {
         const fb = frameBounds(id);
@@ -696,7 +861,7 @@
           bubblingMouseEvents: false,
         }).on("click", () => selectFrame(id)).addTo(overviewLayer);
       }
-      const note = zoomNote();
+      const note = zoomNote() || benchLabel();
       hint(note || (state.sel ? "" : "Zoom in to choose an area"), !!note);
     }
     // Drawn areas: their own outline, tinted by status; dashed until scanned.
@@ -714,7 +879,7 @@
     const id = frameId(e.latlng.lat, e.latlng.lng);
     if (!inRegion(id)) return toast("That's outside the area this map covers.");
     if (map.getZoom() < C.MIN_FRAME_ZOOM) {
-      map.setView(e.latlng, C.MIN_FRAME_ZOOM + 1);
+      jump(1, e.latlng);                                   // county, then sub-county, then the squares
       return;
     }
     selectFrame(id);
@@ -766,6 +931,7 @@
     if (gridImage) map.removeLayer(gridImage);
     if (outline) map.removeLayer(outline);
     gridImage = outline = null;
+    seeThrough();
     plotLayer.clearLayers();
     state.change = null;
     const s = state.sel;
@@ -782,6 +948,7 @@
         ? gridPicture(state.change.codes, rows, cols, CHANGE)
         : gridPicture(g.codes, rows, cols, DENSITY);
       gridImage = L.imageOverlay(pic, gb, { pane: "grid", className: "pixelated", interactive: false }).addTo(map);
+      seeThrough();
       if (!state.change && !isLandsat(s.season)) {     // history maps are not for sending crews
         for (const p of sc.plots || []) {
           L.circleMarker([p.lat, p.lon], {
@@ -810,42 +977,79 @@
     syncSheet();
   }
 
+  // A part of the panel that folds open like "Scan details". The open ones are kept on this device,
+  // so the panel refreshing (it does, while a scan runs) never folds them shut.
+  const touchScreen = !!window.matchMedia?.("(pointer: coarse)").matches;
+  const openSecs = new Set(store.get("open", touchScreen ? ["inprogress", "recent"] : ["inprogress", "recent", "howto"]));
+  const sec = (key, title, body, note = "") => `<details class="sec" data-sec="${esc(key)}"${openSecs.has(key) ? " open" : ""}>
+    <summary>${title}${note ? ` <span class="sec-note">${esc(note)}</span>` : ""}</summary>${body}</details>`;
+
+  // ---- a pin: Drop pin marks the middle of the map, Go to pin comes back to it at once (kept on this device)
+  let pin = store.get("pin", null), pinMark = null, pinBtn = null;
+  function drawPin() {
+    if (pinMark) pinMark.remove();
+    pinMark = null;
+    if (pin) {
+      pinMark = L.marker([pin.lat, pin.lon], { keyboard: false, title: "Your pin",
+        icon: L.divIcon({ className: "pin", iconSize: [26, 36], iconAnchor: [13, 35], popupAnchor: [0, -32],
+          html: '<svg viewBox="0 0 26 36" width="26" height="36" aria-hidden="true"><path d="M13 1C6.4 1 1 6.3 1 12.8 1 21.6 13 35 13 35s12-13.4 12-22.2C25 6.3 19.6 1 13 1z" fill="#b4451f" stroke="#fafbf1" stroke-width="2"/><circle cx="13" cy="13" r="4.5" fill="#fafbf1"/></svg>' }) })
+        .bindPopup(`<strong>Your pin</strong><br>${Math.abs(pin.lat).toFixed(4)}° ${pin.lat >= 0 ? "N" : "S"}, ${pin.lon.toFixed(4)}° E
+          <br><button class="link" data-pin="remove">Remove pin</button>`).addTo(map);
+    }
+    if (pinBtn) pinBtn.textContent = pin ? "Go to pin" : "Drop pin";
+  }
+  function dropPin(ll) {
+    pin = { lat: +ll.lat.toFixed(5), lon: +ll.lng.toFixed(5), z: map.getZoom() };
+    store.set("pin", pin);
+    drawPin();
+    toast("Pinned. Go to pin brings you back here from anywhere.");
+  }
+  function pinAction() {
+    if (!pin) return dropPin(viewCentre());
+    map.setView(centreFor(L.latLng(pin.lat, pin.lon), pin.z), pin.z);
+  }
+
   function homeView() {
     const recent = state.recent.slice(0, 6);
     let h = `<p class="eyebrow">Prosopis map</p><h1>Where is the Prosopis?</h1><div class="more">
       <p>Zoom in until squares appear, then tap one. Each square is about 11 × 11 km.${VIEW ? "" :
         " Or draw around exactly the place you want."}</p>
       <button class="btn" data-act="locate">Use my location</button>
-      ${VIEW ? "" : `<button class="btn ghost" data-act="draw">Draw an area</button>`}${howTo()}`;
+      ${VIEW ? "" : `<button class="btn ghost" data-act="draw">Draw an area</button>`}`;
     if (state.outbox.length) {
-      h += `<h2>Scans in progress</h2><ul class="recent">${state.outbox.map((j) =>
+      h += sec("inprogress", "Scans in progress", `<ul class="recent">${state.outbox.map((j) =>
         `<li><button data-act="open" data-f="${esc(j.frame)}" data-s="${j.season ?? ""}">
-          <span>${esc(frameName(j.frame))} · ${j.kind === "landsat" ? "Landsat history" : j.season}</span><span>${j.sent ? "scanning" : "waiting to send"}</span></button></li>`).join("")}</ul>`;
+          <span>${esc(frameName(j.frame))} · ${j.kind === "landsat" ? "Landsat history" : j.season}</span><span>${j.sent ? "scanning" : "waiting to send"}</span></button></li>`).join("")}</ul>`,
+        `${state.outbox.length}`);
     }
     const hj = state.hjob;
     if (hj) {
-      h += `<h2>Tree height in progress</h2><ul class="recent"><li><button data-act="open" data-f="${esc(hj.frame)}">
-        <span>${esc(frameName(hj.frame))}</span><span>${hj.phase === "paused" ? "paused" : `${heightPct(hj)}%`}</span></button></li></ul>`;
+      h += sec("hjob", "Tree height in progress", `<ul class="recent"><li><button data-act="open" data-f="${esc(hj.frame)}">
+        <span>${esc(frameName(hj.frame))}</span><span>${hj.phase === "paused" ? "paused" : `${heightPct(hj)}%`}</span></button></li></ul>`);
     }
     if (recent.length) {
-      h += `<h2>Opened recently · work offline</h2><ul class="recent">${recent.map((r) =>
+      h += sec("recent", "Opened recently · work offline", `<ul class="recent">${recent.map((r) =>
         `<li><button data-act="open" data-f="${esc(r.frame)}" data-s="${r.season}">
-          <span>${esc(frameName(r.frame))} · ${esc(seasonLabel(r.season))}</span><span>${esc(isLandsat(r.season) ? STATUS.history.label : STATUS[r.status]?.label || "")}</span></button></li>`).join("")}</ul>`;
+          <span>${esc(frameName(r.frame))} · ${esc(seasonLabel(r.season))}</span><span>${esc(isLandsat(r.season) ? STATUS.history.label : STATUS[r.status]?.label || "")}</span></button></li>`).join("")}</ul>`,
+        `${recent.length}`);
     }
-    return h + `</div>`;
+    return h + howTo() + `</div>`;
   }
 
   // How to move the map, for a finger or for a mouse and keyboard.
   function howTo() {
     const touch = !!window.matchMedia?.("(pointer: coarse)").matches;
     const tips = touch
-      ? ["Pinch with two fingers to zoom in or out.", "Drag with one finger to move the map.",
-         "Double-tap to zoom in on a spot.", "Tap a dot or a square to open it."]
-      : ["Scroll, or pinch on a trackpad, to zoom in or out.", "Drag to move the map. Double-click to zoom in.",
-         "Hold Shift and drag a box to zoom straight to it.", "Keys: + and − zoom, the arrows move.",
+      ? ["Tap the map to step closer: the county, the sub-county, then the squares.",
+         "Pinch with two fingers to zoom freely. Drag with one finger to move.", "Tap a dot or a square to open it."]
+      : ["Click the map, or use + and −, to step between Kenya, the county and the sub-county.",
+         "Scroll, or pinch on a trackpad, to zoom freely. Drag to move.",
+         "Hold Shift and drag a box to zoom straight to it. Keys: + and − zoom, the arrows move.",
          "Click a dot or a square to open it."];
-    return `<details class="tips"${touch ? "" : " open"}><summary>Moving the map</summary><ul>${tips.map((t) => `<li>${t}</li>`).join("")}
-      <li>The scale at the bottom left shows the distance at this zoom.</li></ul></details>`;
+    return sec("howto", "Moving the map", `<ul class="tips">${tips.map((t) => `<li>${t}</li>`).join("")}
+      <li>Drop pin marks the middle of the map; Go to pin brings you back to it at once. Press and hold the map
+      (right-click on a computer) to pin that spot instead.</li>
+      <li>The scale at the bottom left shows the distance at this zoom.</li></ul>`);
   }
 
   function areaView(s) {
@@ -955,19 +1159,19 @@
     const hist = state.history?.frame === s.frame ? state.history : null;
     const years = (hist?.years || []).slice().sort((a, b) => b.season - a.season);
     if (VIEW && !years.length) return "";
-    let h = `<h2>History since 1984</h2>`;
+    let h = "";
     if (years.length) {
       const skipped = Object.keys(hist.skipped || {}).length;
       h += `<p class="small">Mapped from Landsat for ${years.length} years (${years[years.length - 1].season}–${years[0].season})${
         hist.created ? `, ${when(hist.created)}` : ""}. Pick a year under Season, or compare one with today's map.</p>
-        <details><summary>Prosopis by year</summary><dl class="figures">${years.map((y) =>
+        ${sec("years", "Prosopis by year", `<dl class="figures">${years.map((y) =>
           `<dt>${y.season}${y.status === "cannot" ? " · can't judge" : y.few_images ? " · few images" : ""}</dt><dd>${
             y.status === "cannot" ? "–" : `${fmt(y.area_ha?.low)}–${fmt(y.area_ha?.high)} ha`}</dd>`).join("")}</dl>${
           skipped ? `<p class="small">${skipped} years had no clear dry- and wet-season images and were skipped.</p>` : ""}
           <p class="small">"Can't judge": too little clear ground, or land unlike what the model learned from.
           "Few images": one clear scene in the dry or the wet season. Before 2000 Baringo has only a handful of Landsat 5
           images and the model learned from 2002–2016, so read the 1980s and 1990s as rough. Single years also swing
-          with the rains: trust the trend over several years more than any one year.</p></details>`;
+          with the rains: trust the trend over several years more than any one year.</p>`)}`;
     } else if (hist?.failed) {
       h += `<p class="small">The last Landsat history run failed: ${esc(hist.message)}</p>`;
     } else {
@@ -978,12 +1182,12 @@
       h += `<button class="btn ghost" data-act="landsat" ${ljob ? "disabled" : ""}>${years.length ? "Run Landsat history again" : "Scan Landsat history"}</button>
         <p class="small">Takes about an hour (a Sentinel-2 scan takes 5–15 minutes). You can close this page meanwhile.</p>`;
     }
-    return h;
+    return sec("history", "History since 1984", h, years.length ? `${years.length} years` : ljob ? "running" : "");
   }
 
   function scanDetails(sc) {
     const im = sc.images || {};
-    return `<details><summary>Scan details</summary><dl>
+    return sec("details", "Scan details", `<dl>
       <dt>Images</dt><dd>${esc(im.sensor)}, ${esc(im.n_scenes ?? "?")} ${im.n_tiles ? `dates (${esc(im.n_tiles)} scenes stitched)` : "scenes"}</dd>
       <dt>Dry season</dt><dd>${day(im.dry?.[0])} – ${day(im.dry?.[1])}</dd>
       <dt>Wet season</dt><dd>${day(im.wet?.[0])} – ${day(im.wet?.[1])}</dd>
@@ -992,7 +1196,7 @@
       <dt>Familiar land</dt><dd>${Math.round((sc.applicability ?? 0) * 100)}% of the area looks like land the model learned from</dd>
       ${sc.model?.spatial_cv_accuracy ? `<dt>Tested accuracy</dt><dd>${Math.round(sc.model.spatial_cv_accuracy * 100)}% of held-out Baringo pixels right</dd>` : ""}
       <dt>Made</dt><dd>${sc.created ? when(sc.created) : "–"}</dd>
-    </dl></details>`;
+    </dl>`);
   }
 
   function pendingBox(j) {
@@ -1119,10 +1323,65 @@
         loadSelection();
       }
     });
+    body.addEventListener("toggle", (e) => {                 // "toggle" doesn't bubble: caught on the way down
+      const k = e.target.dataset?.sec;
+      if (!k) return;
+      if (e.target.open) openSecs.add(k); else openSecs.delete(k);
+      store.set("open", [...openSecs]);
+    }, true);
     $("sheet").addEventListener("click", () => { state.collapsed = !state.collapsed; render(); });
     $("banner").addEventListener("click", (e) => {
       if (e.target.dataset.b === "signin") location.reload();
     });
+  }
+
+  // ------------------------------------------------------------ 8b. the API
+  // Scan, tree-height and progress requests go to the Cloudflare functions (functions/api/), which
+  // hold the GitHub token. A website copy built with a scan token (tools/build_site.py) has
+  // API_URL "github": the page asks GitHub itself, with the token from data/api.json, which is
+  // encrypted with the map password like every data file. Same requests, same answers.
+  const DIRECT = C.API_URL === "github";
+  const JOBS = { scan: "scan.yml", height: "height.yml", landsat: "landsat.yml", area: "area.yml" };
+  let ghKey = null;
+
+  function api(path, opts = {}) {
+    return DIRECT ? github(path, opts) : fetchJSON(API + path, opts);
+  }
+
+  async function github(path, { method = "GET", body } = {}) {
+    const fail = (say) => Object.assign(new Error(say), { say });
+    if (!ghKey) ghKey = (await fetchJSON(C.DATA_URL + "api.json", { tries: 2 }))?.github || null;
+    if (!ghKey?.token) throw fail("This copy of the map can't start scans.");
+    const call = async (p, init = {}) => {
+      const r = await fetch(`https://api.github.com/repos/${ghKey.repo}${p}`, { ...init, cache: "no-store", headers: {
+        Authorization: `Bearer ${ghKey.token}`, Accept: "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28" } });
+      if (r.status === 401 || r.status === 403) throw fail("GitHub refused the scan key. It may have expired: make a new one.");
+      if (!r.ok) throw new Error("GitHub answered " + r.status);
+      return r.status === 204 ? {} : r.json();
+    };
+    const [route, query] = path.split("?");
+    if (method === "POST") {                              // as functions/api/scan.js and height.js
+      const b = JSON.parse(body), id = b.request_id;
+      const area = b.area && { area_id: b.area.id, polygon: b.area.polygon.map(([la, lo]) => `${la.toFixed(5)},${lo.toFixed(5)}`).join(";"),
+        area_name: String(b.area.name || "").replace(/[^\p{L}\p{N} .,'()-]/gu, "").trim().slice(0, 60) };
+      const [job, inputs] = route === "/height"
+        ? (area ? ["area", { task: "height", ...area, season: "", request_id: id }] : ["height", { frame: b.frame, request_id: id }])
+        : area ? ["area", { task: "scan", ...area, season: String(b.season), request_id: id }]
+        : b.sensor === "landsat" ? ["landsat", { frame: b.frame, request_id: id }]
+        : ["scan", { frame: b.frame, season: String(b.season), request_id: id }];
+      await call(`/actions/workflows/${JOBS[job]}/dispatches`, { method: "POST", body: JSON.stringify({ ref: ghKey.ref || "main", inputs }) });
+      return { ok: true, job, ...inputs };
+    }
+    const q = new URLSearchParams(query), job = q.get("job"), id = q.get("request_id");   // as lib/github.js progress()
+    const runs = await call(`/actions/workflows/${JOBS[job]}/runs?event=workflow_dispatch&per_page=30`);
+    const run = runs.workflow_runs.find((r) => (r.display_title || "").includes(id));
+    if (!run) return { state: "waiting", done: 0, total: 1, step: "Waiting for a server" };
+    const steps = (await call(`/actions/runs/${run.id}/jobs`)).jobs?.[0]?.steps || [];
+    const now = steps.find((x) => x.status === "in_progress");
+    const state = run.status !== "completed" ? (run.status === "queued" ? "waiting" : "running")
+      : run.conclusion === "success" ? "done" : "failed";
+    return { state, done: steps.filter((x) => x.status === "completed").length, total: Math.max(steps.length, 1),
+             step: now?.name || (state === "waiting" ? "Waiting for a server" : "") };
   }
 
   // ------------------------------------------------------------------- 9. scans
@@ -1165,7 +1424,7 @@
         try {
           if (DEMO) await sleep(600);
           else {
-            await fetchJSON(C.API_URL.replace(/\/$/, "") + "/scan", {
+            await api("/scan", {
               method: "POST", tries: 2, timeout: 15000,
               body: JSON.stringify(j.kind === "landsat" ? { frame: j.frame, sensor: "landsat", request_id: j.id }
                 : j.kind === "area" ? { area: areaPayload(j.frame), season: j.season, request_id: j.id }
@@ -1177,7 +1436,7 @@
           j.error = null;
         } catch (e) {
           j.tries++;
-          j.error = e instanceof SignedOut ? "Sign in again to send it." : "Couldn't reach the server yet. Retrying by itself.";
+          j.error = e instanceof SignedOut ? "Sign in again to send it." : e.say || "Couldn't reach the server yet. Retrying by itself.";
           if (e instanceof SignedOut) break;
         } finally {
           saveOutbox();
@@ -1273,7 +1532,7 @@
   const HEIGHT_SOURCE = { name: "Meta/WRI Canopy Height Maps v2 (CHMv2)", licence: "CC BY 4.0",
     url: "https://registry.opendata.aws/dataforgood-fb-forestsv2/", paper: "Brandt et al. 2026, arXiv:2603.06382" };
   const HEIGHT_MAE = 3;                         // m, published error against airborne lidar
-  const canDevice = () => "DecompressionStream" in window && "indexedDB" in window && !!window.RizikiHeight;
+  const canDevice = () => !DIRECT && "DecompressionStream" in window && "indexedDB" in window && !!window.RizikiHeight;
   const saveHjob = () => store.set("hjob", state.hjob);
   let deviceCtl = null, hTimer = null;
 
@@ -1321,7 +1580,13 @@
 
   function heightBlock(s) {
     const h = state.height, j = state.hjob?.frame === s.frame ? state.hjob : null;
-    let out = `<h2>Tree height</h2>`;
+    const typical = h ? heightSummary(h, state.scan).typical : null;
+    const inner = heightInner(s, h, j);
+    return inner ? sec("height", "Tree height", inner, typical != null ? `about ${typical} m` : j ? "running" : "") : "";
+  }
+
+  function heightInner(s, h, j) {
+    let out = "";
     if (h) {
       const m = heightSummary(h, state.scan);
       out += `<dl class="figures">
@@ -1377,8 +1642,8 @@
 
   function harvestEntry(hv) {
     const test = hv.source === "dummy";
-    let out = `<h2>Cleared ground${test ? ' <span class="badge warn">TEST DATA</span>' : ""}</h2>
-      <p class="small">${hv.clearings.length} clearing${hv.clearings.length === 1 ? "" : "s"} recorded at ${esc(hv.site)}
+    const seen = hv.clearings.filter((c) => c.verdict === "seen").length;
+    let out = `<p class="small">${hv.clearings.length} clearing${hv.clearings.length === 1 ? "" : "s"} recorded at ${esc(hv.site)}
       ${test ? "(made-up records for testing, not field data)" : "by the field team"}. Prosopis on the cleared ground,
       as a share of its cells (dashed on the map):</p><table class="harvest"><tr><th>Finished</th><th>Size</th><th>Before</th><th>After</th><th></th></tr>`;
     for (const c of hv.clearings) {
@@ -1402,9 +1667,10 @@
       out += `<p class="small">${nw} more record${nw === 1 ? " waits" : "s wait"} for review
         (${esc([...new Set(hv.waiting_for_review.flatMap((c) => c.flags || []))].join(", ").replace(/_/g, " ") || "held")}).</p>`;
     }
-    return out + `<p class="small">Cleared on the map: its Prosopis share fell to half or less. Too small: under
+    return sec(`cleared-${hv.source}-${hv.site}`, `Cleared ground${test ? ' <span class="badge warn">TEST DATA</span>' : ""}`, out + `<p class="small">Cleared on the map: its Prosopis share fell to half or less. Too small: under
       ${hv.rules?.min_cells || 2} of the map's 1.2 ha cells. Can't tell: over half the cells unjudged. The scan is the one
-      tested on Baringo's 2016 map; it hasn't been checked on the ground here.</p>`;
+      tested on Baringo's 2016 map; it hasn't been checked on the ground here.</p>`,
+      `${hv.clearings.length} clearings · ${seen} seen`);
   }
 
   // ------------------------------------------------------------- 11b. lidar
@@ -1646,7 +1912,7 @@
       if (j.phase === "sending") {
         if (DEMO) await sleep(500);
         else {
-          await fetchJSON(`${API}/height`, { method: "POST", tries: 2, timeout: 15000,
+          await api("/height", { method: "POST", tries: 2, timeout: 15000,
             body: JSON.stringify(isArea(j.frame) ? { area: areaPayload(j.frame), request_id: j.id }
               : { frame: j.frame, request_id: j.id }) });
         }
@@ -1655,8 +1921,7 @@
       }
       j.offline = false;
       const p = DEMO ? demoProgress(j)
-        : await fetchJSON(`${API}/progress?job=${isArea(j.frame) ? "area" : "height"}&request_id=${encodeURIComponent(j.id)}`,
-                          { tries: 1 });
+        : await api(`/progress?job=${isArea(j.frame) ? "area" : "height"}&request_id=${encodeURIComponent(j.id)}`, { tries: 1 });
       if (p) {
         j.done = p.done; j.total = p.total; j.step = p.step;
         j.phase = { waiting: "waiting", running: "running", done: "publishing", failed: "failed" }[p.state] || j.phase;
@@ -1767,7 +2032,6 @@
     if (drawing) return stopDrawing();
     drawing = true;
     map.dragging.disable();
-    map.doubleClickZoom.disable();
     map.boxZoom.disable();
     map.getContainer().classList.add("drawing");
     if (drawBtn) drawBtn.textContent = "Cancel drawing";
@@ -1781,7 +2045,6 @@
     drawPointer = null;
     if (drawLine) { map.removeLayer(drawLine); drawLine = null; }
     map.dragging.enable();
-    map.doubleClickZoom.enable();
     map.boxZoom.enable();
     map.getContainer().classList.remove("drawing");
     if (drawBtn) drawBtn.textContent = "Draw an area";

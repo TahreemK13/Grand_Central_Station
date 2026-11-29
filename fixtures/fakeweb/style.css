@@ -201,3 +201,18 @@ table.harvest td { padding: 5px 6px 5px 0; vertical-align: top; border-bottom: 1
 table.harvest .verdict { font-weight: 600; }
 table.harvest .v-seen { color: #264227; }
 table.harvest .v-notseen { color: #b4451f; }
+
+/* The Prosopis layer slider (app.js seeThrough), from zoom 12 */
+.map-btn.see { display: flex; align-items: center; gap: 8px; padding: 6px 10px; font-weight: 600; }
+.map-btn.see[hidden] { display: none; }
+.map-btn.see input { width: 110px; accent-color: var(--olive); }
+
+/* Panel sections that fold open, like "Scan details" (app.js sec) */
+details.sec { margin: 6px 0 0; padding-top: 4px; border-top: 1px solid var(--line); }
+details.sec > summary { font-size: 15px; padding: 10px 0; }
+details.sec[open] > summary { padding-bottom: 4px; }
+.sec-note { font-weight: 400; color: var(--muted); margin-left: 4px; }
+details.sec details.sec { border-top: 0; margin-top: 0; }
+
+/* Your pin (app.js drawPin) */
+.pin { background: none; border: 0; filter: drop-shadow(0 1px 1px rgba(40, 40, 20, .35)); }
