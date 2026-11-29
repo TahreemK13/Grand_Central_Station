@@ -53,6 +53,13 @@
   const uuid = () => (window.crypto && crypto.randomUUID ? crypto.randomUUID()
     : Date.now().toString(36) + Math.random().toString(36).slice(2));
 
+  // A Sentinel-2 season is a year (2026). A Landsat history year is "L1995": its file is 1995_landsat.json.
+  const isLandsat = (s) => typeof s === "string" && /^L\d{4}$/.test(s);
+  const yearOf = (s) => (isLandsat(s) ? Number(s.slice(1)) : s);
+  const parseSeason = (v) => (isLandsat(v) ? v : Number(v) || null);
+  const seasonLabel = (s) => (isLandsat(s) ? `${yearOf(s)} Landsat` : `${s}`);
+  const keyOf = (sc) => (/^Landsat/.test(sc.images?.sensor || "") ? `L${sc.season}` : sc.season);
+
   function toast(msg, ms = 3500) {
     const t = $("toast");
     t.textContent = msg;
@@ -83,7 +90,29 @@
     return { s, w, n: r9(s + C.FRAME_DEG), e: r9(w + C.FRAME_DEG) };
   }
 
+  // A drawn area: "A" + 9 letters/digits. Its outline is in index.areas once scanned, and on this
+  // phone from the moment it is drawn (a name typed here wins until the next scan sends it).
+  const isArea = (id) => /^A[0-9a-z]{9}$/.test(id || "");
+  function areaInfo(id) {
+    const i = state.index?.areas?.[id], l = store.get(`area:${id}`, null);
+    return i ? { ...i, ...(l && l.name !== undefined ? { name: l.name } : {}) } : l;
+  }
+  function placeBounds(id) {
+    if (!isArea(id)) return frameBounds(id);
+    const b = areaInfo(id)?.bounds;
+    return b ? { s: b[0], w: b[1], n: b[2], e: b[3] } : null;
+  }
+  function allAreas() {
+    const ids = new Set(Object.keys(state.index?.areas || {}));
+    for (const k of store.keys("area:")) ids.add(k.slice(5));
+    return [...ids].map(areaInfo).filter((a) => a?.polygon);
+  }
+
   function frameName(id) {
+    if (isArea(id)) {
+      const a = areaInfo(id);
+      return a?.name || `Drawn area, ${fmt(a?.area_ha)} ha`;
+    }
     const b = frameBounds(id);
     const lat = (b.s + b.n) / 2, lon = (b.w + b.e) / 2;
     return `${Math.abs(lat).toFixed(2)}° ${lat >= 0 ? "N" : "S"}, ` +
@@ -132,6 +161,7 @@
     collapsed: false,
     signedOut: false,
     height: null,                      // tree-height estimate for the area shown
+    history: null,                     // Landsat history summary for the area shown
     hjob: VIEW ? null : store.get("hjob", null),   // the height estimate running, if any
     hmode: store.get("hmode", "cloud"),
   };
@@ -140,8 +170,8 @@
   // opens the same thing:  #N0040_E03600/2026/2016  (frame / season / compare)
   function readHash() {
     const p = decodeURIComponent(location.hash.replace(/^#/, "")).split("/");
-    if (!frameBounds(p[0])) return null;
-    return { frame: p[0], season: Number(p[1]) || null, compare: Number(p[2]) || null };
+    if (!frameBounds(p[0]) && !isArea(p[0])) return null;
+    return { frame: p[0], season: parseSeason(p[1]), compare: parseSeason(p[2]) };
   }
 
   function saveSelection() {
@@ -210,6 +240,11 @@
     } catch (e) { /* offline: keep the saved copy */ }
     if (DEMO) mergeDemoScans();
     drawFrames();
+    if (pendingWant && placeBounds(pendingWant.frame)) {
+      const w = pendingWant;
+      pendingWant = null;
+      return selectFrame(w.frame, w.season, w.compare);
+    }
     if (state.sel && !state.scan) loadSelection();
     else render();
   }
@@ -223,11 +258,14 @@
       const d = store.get(`demo:${frame}:${season}`, null);
       if (d) return d;
     }
-    const listed = state.index?.frames?.[frame]?.scans?.includes(season);
+    const fr = isArea(frame) ? state.index?.areas?.[frame] : state.index?.frames?.[frame];
+    const listed = isLandsat(season) ? fr?.landsat?.includes(yearOf(season)) : fr?.scans?.includes(season);
     const saved = store.get(scanKey(frame, season), null);
     if (!listed && !fresh) return saved;
+    const file = isLandsat(season) ? `${yearOf(season)}_landsat` : season;
+    const dir = isArea(frame) ? "areas" : "scans";
     try {
-      const sc = await fetchJSON(`${C.DATA_URL}scans/${frame}/${season}.json?t=${Date.now()}`,
+      const sc = await fetchJSON(`${C.DATA_URL}${dir}/${frame}/${file}.json?t=${Date.now()}`,
                                  { tries: fresh ? 1 : 3 });
       if (sc) keep(sc);
       return sc || saved;
@@ -239,9 +277,10 @@
 
   // Keep the last 12 scans opened on the phone, for offline use.
   function keep(sc) {
-    store.set(scanKey(sc.frame, sc.season), sc);
-    state.recent = [{ frame: sc.frame, season: sc.season, status: sc.status },
-      ...state.recent.filter((r) => !(r.frame === sc.frame && r.season === sc.season))];
+    const k = keyOf(sc);
+    store.set(scanKey(sc.frame, k), sc);
+    state.recent = [{ frame: sc.frame, season: k, status: sc.status },
+      ...state.recent.filter((r) => !(r.frame === sc.frame && r.season === k))];
     for (const old of state.recent.slice(12)) store.del(scanKey(old.frame, old.season));
     state.recent = state.recent.slice(0, 12);
     store.set("recent", state.recent);
@@ -250,7 +289,19 @@
   function addToIndex(sc) {
     const idx = state.index || (state.index = { frames: {} });
     idx.frames = idx.frames || {};
+    if (isArea(sc.frame)) {
+      idx.areas = idx.areas || {};
+      const a = idx.areas[sc.frame] || (idx.areas[sc.frame] = { ...(sc.area || areaInfo(sc.frame) || {}), scans: [] });
+      if (!a.scans.includes(sc.season)) a.scans.push(sc.season);
+      a.scans.sort((x, y) => y - x);
+      if (sc.season === a.scans[0]) { a.status = sc.status; a.images_to = sc.images?.to; }
+      return;
+    }
     const fr = idx.frames[sc.frame] || (idx.frames[sc.frame] = { scans: [] });
+    if (isLandsat(keyOf(sc))) {                  // history years are listed apart from the Sentinel-2 seasons
+      fr.landsat = [...new Set([...(fr.landsat || []), sc.season])].sort((a, b) => b - a);
+      return;
+    }
     if (!fr.scans.includes(sc.season)) fr.scans.push(sc.season);
     fr.scans.sort((a, b) => b - a);
     if (sc.season === fr.scans[0]) {
@@ -260,17 +311,41 @@
     }
   }
 
+  // The Landsat history summary of a frame (scans/<frame>/history_landsat.json), kept on the phone.
+  async function loadHistory(frame, { fresh = false } = {}) {
+    if (DEMO) {
+      const d = store.get(`demohistory:${frame}`, null);
+      if (d) return d;
+    }
+    const saved = store.get(`history:${frame}`, null);
+    if (!fresh && !state.index?.frames?.[frame]?.landsat_history) return saved;
+    try {
+      const h = await fetchJSON(`${C.DATA_URL}scans/${frame}/history_landsat.json?t=${Date.now()}`,
+                                { tries: fresh ? 1 : 2 });
+      if (h) store.set(`history:${frame}`, h);
+      return h || saved;
+    } catch (e) {
+      return saved;
+    }
+  }
+
   // ------------------------------------------------------------------ 6. status
   const STATUS = {
     plan:   { label: "Plan crews",       say: "Good enough to plan a full team. Take the plot list." },
     scout:  { label: "Scout first",      say: "Send 2–3 people to check the points before sending a team." },
     cannot: { label: "Can't judge here", say: "Don't send anyone based on this map." },
+    history: { label: "History map", say: "Landsat record of how the infestation spread. For comparing years, not for sending anyone." },
     none:   { label: "Not scanned",      say: VIEW ? "There's no map of this area yet." : "Scan this area to see where Prosopis is." },
   };
 
   // The status the scanner gave, made stricter if the map has gone stale.
   function statusOf(sc) {
     if (!sc) return { code: "none", reasons: [] };
+    if (isLandsat(keyOf(sc))) {                  // the scanner's own check still decides "can't judge"
+      const reasons = sc.status === "cannot" ? [...(sc.status_reasons || [])] : [];
+      if (sc.demo) reasons.unshift("Demo data, not a real scan.");
+      return { code: sc.status === "cannot" ? "cannot" : "history", reasons };
+    }
     let code = STATUS[sc.status] ? sc.status : "cannot";
     const reasons = [...(sc.status_reasons || [])];
     const latest = state.index?.latest_season;
@@ -294,6 +369,10 @@
     }
     if (sc.failed) return "";
     const to = sc.images?.to || sc.images?.wet?.[1] || sc.images?.dry?.[1];
+    if (isLandsat(keyOf(sc))) {
+      return `Landsat map of the ${sc.season} season (dry Jan–Mar + wet Apr–Aug), images up to ${day(to)}. ` +
+        "Landsat pixels are about 30 m, so small stands show less sharply than on Sentinel-2.";
+    }
     const said = `Map from the ${sc.season} season (dry Jan–Mar + wet Apr–Aug), images up to ${day(to)}.`;
     if (idx.latest_season && sc.season < idx.latest_season) {
       return said + ` A newer season (${idx.latest_season}) is available.`;
@@ -311,18 +390,38 @@
   const DENSITY = { "1": [216, 207, 138, 175], "2": [168, 147, 0, 205], "3": [72, 69, 0, 230], "9": [140, 141, 137, 150] };
   const CHANGE = { c: [38, 66, 39, 230], n: [180, 69, 31, 230], s: [72, 69, 0, 110], u: [140, 141, 137, 140] };
   const STATUS_COLOUR = { plan: "#264227", scout: "#a89300", cannot: "#b4451f" };
+  const KENYA_COLOUR = "#b8952a";            // Riziki's accent on nbs-ea.com
+  const KENYA_BOX = [[-4.68, 33.89], [5.03, 41.89]];
   const css = (rgba) => `rgba(${rgba[0]},${rgba[1]},${rgba[2]},${(rgba[3] / 255).toFixed(2)})`;
 
-  let map, frameLayer, overviewLayer, plotLayer, gridImage, outline, meDot, hintEl;
+  let map, frameLayer, overviewLayer, plotLayer, gridImage, outline, meDot, hintEl, drawBtn, lidarLayer, lidarBtn;
+  let pendingWant = null;                    // a link to a drawn area, opened once the index arrives
+  const bases = {};                          // background maps: local names (OpenStreetMap), English (CARTO, with a key)
+  let names = "local", namesBtn, kenyaZoom = 6, kenyaLine, worldLines, worldAsked = false, baseTimer = 0;
+  let sheetH = 0, shiftLat = null, firstFit = false;
 
   function initMap() {
-    map = L.map("map", { preferCanvas: true, minZoom: 5, maxZoom: C.BASEMAP.maxZoom });
-    L.tileLayer(C.BASEMAP.url, {
-      attribution: C.BASEMAP.attribution, maxZoom: C.BASEMAP.maxZoom, crossOrigin: "anonymous",
-      ...(C.BASEMAP.maxNativeZoom ? { maxNativeZoom: C.BASEMAP.maxNativeZoom } : {}),
-    }).addTo(map);
+    const calm = !!window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+    map = L.map("map", {
+      preferCanvas: true, minZoom: 2, maxZoom: C.BASEMAP.maxZoom,
+      scrollWheelZoom: false,                // smoothWheel() does wheel and trackpad zoom
+      zoomAnimation: !calm, fadeAnimation: !calm && !L.Browser.mobile,   // tiles pop in on phones: less work
+    });
+    // updateWhenZooming false: during a pinch the map waits until the fingers stop before fetching tiles.
+    const tiles = { maxZoom: C.BASEMAP.maxZoom, crossOrigin: "anonymous", updateWhenZooming: false };
+    bases.local = L.tileLayer(C.BASEMAP.url, { ...tiles, attribution: C.BASEMAP.attribution,
+      ...(C.BASEMAP.maxNativeZoom ? { maxNativeZoom: C.BASEMAP.maxNativeZoom } : {}) });
+    if (C.CARTO_KEY) {
+      bases.en = L.tileLayer(`https://basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}.png?key=${encodeURIComponent(C.CARTO_KEY)}`,
+        { ...tiles, attribution: `${C.BASEMAP.attribution}, &copy; <a href="https://carto.com/attribution">CARTO</a>` });
+      names = store.get("names", "en") === "local" ? "local" : "en";
+    }
+    // Kenya and country outlines sit under everything else.
+    map.createPane("outline").style.zIndex = 340;
     // The density picture sits under the frame lines.
     map.createPane("grid").style.zIndex = 350;
+    // Lidar outlines sit above the frames and drawn areas, as SVG so clicks elsewhere pass through.
+    map.createPane("lidar").style.zIndex = 450;
 
     const R = C.REGION;
     map.setMaxBounds([[R.south - 4, R.west - 4], [R.north + 4, R.east + 4]]);
@@ -342,23 +441,226 @@
       },
     });
     map.addControl(new Locate());
+    const Lidar = L.Control.extend({
+      options: { position: "topleft" },
+      onAdd() {
+        lidarBtn = L.DomUtil.create("button", "map-btn leaflet-bar");
+        lidarBtn.type = "button";
+        lidarBtn.textContent = "Lidar sites";
+        L.DomEvent.disableClickPropagation(lidarBtn);
+        lidarBtn.addEventListener("click", () => showLidar(!lidarLayer));
+        return lidarBtn;
+      },
+    });
+    map.addControl(new Lidar());
+    if (bases.en) {
+      const Names = L.Control.extend({
+        options: { position: "topleft" },
+        onAdd() {
+          namesBtn = L.DomUtil.create("button", "map-btn leaflet-bar");
+          namesBtn.type = "button";
+          L.DomEvent.disableClickPropagation(namesBtn);
+          namesBtn.addEventListener("click", () => {
+            names = names === "en" ? "local" : "en";
+            store.set("names", names);
+            updateBase();
+          });
+          return namesBtn;
+        },
+      });
+      map.addControl(new Names());
+    }
+    L.control.scale({ imperial: false, maxWidth: 120, updateWhenIdle: true }).addTo(map);
+    smoothWheel();
+    map.on("popupopen", (e) => {
+      const b = e.popup.getElement()?.querySelector("[data-lidar]");
+      if (b) b.addEventListener("click", () => lidarPicture(b.dataset.lidar, b));
+    });
+    if (!VIEW) {
+      const Draw = L.Control.extend({
+        options: { position: "topleft" },
+        onAdd() {
+          drawBtn = L.DomUtil.create("button", "map-btn leaflet-bar");
+          drawBtn.type = "button";
+          drawBtn.textContent = "Draw an area";
+          L.DomEvent.disableClickPropagation(drawBtn);
+          drawBtn.addEventListener("click", startDrawing);
+          return drawBtn;
+        },
+      });
+      map.addControl(new Draw());
+      const el = map.getContainer();
+      el.addEventListener("pointerdown", onDrawDown, true);
+      el.addEventListener("pointermove", onDrawMove, true);
+      el.addEventListener("pointerup", onDrawUp, true);
+      el.addEventListener("pointercancel", onDrawUp, true);
+      document.addEventListener("keydown", (e) => { if (e.key === "Escape" && drawing) stopDrawing(); });
+    }
     hintEl = L.DomUtil.create("div", "hint", map.getContainer());
 
     const v = store.get("view", null);
     if (v) map.setView([v.lat, v.lon], v.z);
-    else map.fitBounds([[R.south, R.west], [R.north, R.east]]);
+    else { map.fitBounds([[R.south, R.west], [R.north, R.east]]); firstFit = true; }
+    fitLook();
+    loadOutline("kenya").then((p) => {
+      if (!p) return;
+      kenyaLine = L.polygon(p, { pane: "outline", interactive: false, color: KENYA_COLOUR, weight: 2.5, fillColor: KENYA_COLOUR, fillOpacity: 0 });
+      zoomLook(map.getZoom());
+    });
 
     map.on("moveend", () => {
       const c = map.getCenter();
       store.set("view", { lat: c.lat, lon: c.lng, z: map.getZoom() });
       drawFrames();
     });
+    map.on("zoomanim", (e) => zoomLook(e.zoom));     // start fading as the zoom starts
+    map.on("zoomend", () => { keepKenyaInView(); zoomLook(map.getZoom()); });
+    map.on("resize", () => { sheetH = -1000; syncSheet(); });
     map.on("click", onMapClick);
   }
 
-  function hint(text) {
+  function hint(text, note = false) {
     hintEl.textContent = text;
     hintEl.hidden = !text;
+    hintEl.classList.toggle("note", note);
+  }
+
+  // ---- zooming out past Kenya
+  // At the zoom that shows all of Kenya, Kenya gets an outline in Riziki's colour. Each step further out
+  // the map pictures fade; from the third step they stop loading, and thin country lines keep you oriented.
+  // The notes come from config.js (ZOOM_OUT_NOTES).
+  function fitLook() {
+    kenyaZoom = map.getBoundsZoom(KENYA_BOX, false, L.point(0, Math.max(0, sheetH)));   // above the sheet on a phone
+    map.setMinZoom(Math.max(2, Math.ceil(Math.log2(map.getSize().x / 256))));   // never wider than one world
+    keepKenyaInView();
+    zoomLook(map.getZoom());
+  }
+
+  // Leaflet keeps the view inside maxBounds and centres them when zoomed far out. On a phone the sheet
+  // covers the bottom of the map, so the bounds move south by half its height: Kenya then sits in the
+  // middle of the part of the map you can see.
+  function keepKenyaInView() {
+    const R = C.REGION, z = map.getZoom(), mid = L.latLngBounds(KENYA_BOX).getCenter();
+    const d = sheetH > 0 ? mid.lat - map.unproject(map.project(mid, z).add([0, sheetH / 2]), z).lat : 0;
+    if (shiftLat !== null && Math.abs(d - shiftLat) < 0.01) return;
+    shiftLat = d;
+    map.setMaxBounds([[R.south - 4 - d, R.west - 4], [R.north + 4 - d, R.east + 4]]);
+  }
+
+  function zoomLook(z) {
+    const out = kenyaZoom - Math.round(z);              // steps out from all of Kenya
+    map.getPane("tilePane").style.opacity = out <= 0 ? 1 : out === 1 ? 0.6 : out === 2 ? 0.3 : 0;
+    clearTimeout(baseTimer);
+    if (out >= 3) baseTimer = setTimeout(updateBase, 450);   // after the fade: stop fetching tiles
+    else updateBase();
+    if (kenyaLine) {
+      if (out < 0) kenyaLine.remove();
+      else kenyaLine.setStyle({ weight: out >= 2 ? 2 : 2.5, fillOpacity: out >= 3 ? 0.45 : out === 2 ? 0.2 : 0 }).addTo(map);
+    }
+    if (out >= 2 && !worldAsked) {
+      worldAsked = true;
+      loadOutline("world").then((p) => {
+        if (p) worldLines = L.polygon(p, { pane: "outline", interactive: false, color: "#8c8d89", weight: 0.8, opacity: 0.8, fill: false });
+        zoomLook(map.getZoom());
+      });
+    }
+    if (worldLines) out >= 2 ? worldLines.addTo(map) : worldLines.remove();
+  }
+
+  // The background map for the names chosen, or none when zoomed far out.
+  function updateBase() {
+    const want = kenyaZoom - map.getZoom() >= 3 ? null : bases[names];
+    for (const l of Object.values(bases)) if (l !== want) l.remove();
+    if (want) want.addTo(map);
+    if (namesBtn) namesBtn.textContent = names === "en" ? "Names: English" : "Names: local";
+  }
+
+  function zoomNote() {
+    const notes = C.ZOOM_OUT_NOTES || [];
+    let note = "";
+    for (let i = 0; i < Math.min(kenyaZoom - map.getZoom(), notes.length); i++) note = notes[i] || note;
+    return note;
+  }
+
+  // Outlines are stored flat ([lat, lon, lat, lon, ...] per ring) to keep the files small.
+  async function loadOutline(name) {
+    try {
+      const d = await (await fetch(`geo/${name}.json`)).json();
+      return d.polygons.map((p) => p.map((ring) => {
+        const out = [];
+        for (let i = 0; i < ring.length; i += 2) out.push([ring[i], ring[i + 1]]);
+        return out;
+      }));
+    } catch (e) {
+      return null;                                     // offline the first time: no outline, nothing else breaks
+    }
+  }
+
+  // ---- wheel and trackpad zoom
+  // Leaflet's own wheel zoom jumps a whole level at a time and ignores input while each jump animates,
+  // which feels clunky on a trackpad. This moves the map frame by frame the way pinching on a phone does
+  // (Leaflet's pinch path, so tiles are only stretched until the end), then settles on a whole level so
+  // the map pictures stay sharp.
+  function smoothWheel() {
+    let goal = null, from = 0, at = null, frame = 0, idle = 0;
+    const around = (z) => {                            // the centre that keeps the point under the pointer still
+      const half = map.getSize().divideBy(2);
+      return map.containerPointToLatLng(half.add(at.subtract(half).multiplyBy(1 - 1 / map.getZoomScale(z))));
+    };
+    const step = () => {
+      const z0 = map.getZoom(), z = z0 + (goal - z0) * 0.35;
+      map._move(around(z), z, { pinch: true, round: false });
+      if (Math.abs(goal - z) > 0.01) frame = requestAnimationFrame(step);
+    };
+    const settle = () => {
+      cancelAnimationFrame(frame);
+      let z = Math.round(goal);
+      if (z === from && Math.abs(goal - from) > 0.1) z = from + Math.sign(goal - from);    // a small nudge still moves a level
+      z = map._limitZoom(z);
+      goal = null;
+      if (map._zoomAnimated && map.getZoom() !== z) map._animateZoom(around(z), z, true, map.options.zoomSnap);
+      else map._resetView(around(z), z);
+    };
+    map.getContainer().addEventListener("wheel", (e) => {
+      e.preventDefault();
+      if (map._animatingZoom) return;                  // settling: ignore for a moment, as a phone does
+      if (goal === null) {
+        map._stop();
+        from = goal = map.getZoom();
+        map._moveStart(true, false);
+      }
+      at = map.mouseEventToContainerPoint(e);
+      goal = Math.max(map.getMinZoom(), Math.min(map.getMaxZoom(), goal + wheelZoom(e)));
+      cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(step);
+      clearTimeout(idle);
+      idle = setTimeout(settle, 160);
+    }, { passive: false });
+  }
+
+  // Zoom levels for one wheel event. A trackpad pinch (sent with ctrlKey) follows the fingers;
+  // one click of a mouse wheel is about one level.
+  function wheelZoom(e) {
+    let d = e.deltaY;
+    if (e.deltaMode === 1) d *= 40;                    // lines: Firefox mouse wheels
+    else if (e.deltaMode === 2) d *= 800;              // pages
+    else if (d && d % 4.000244140625 === 0) d *= 30;   // Chrome on a Mac sends a wheel click as 4.000244…
+    return Math.max(-1, Math.min(1, -d * (e.ctrlKey ? 0.0144 : 0.0083)));
+  }
+
+  // On a phone the sheet covers the bottom of the map: keep the scale and the map credits just above it,
+  // and fit Kenya into the part above it.
+  function syncSheet() {
+    if (!map) return;
+    const h = window.innerWidth < 900 ? $("panel").offsetHeight : 0;
+    map.getContainer().style.setProperty("--sheet", `${h}px`);
+    if (Math.abs(h - sheetH) < 24) return;
+    sheetH = h;
+    if (firstFit && h && $("panel-body").firstChild) {     // first visit on a phone: all of Kenya above the sheet
+      map.fitBounds(KENYA_BOX, { paddingBottomRight: [0, h], animate: false });
+      firstFit = false;
+    }
+    fitLook();
   }
 
   // Zoomed in: draw every frame square in view (scanned ones tinted).
@@ -394,11 +696,21 @@
           bubblingMouseEvents: false,
         }).on("click", () => selectFrame(id)).addTo(overviewLayer);
       }
-      hint(state.sel ? "" : "Zoom in to choose an area");
+      const note = zoomNote();
+      hint(note || (state.sel ? "" : "Zoom in to choose an area"), !!note);
     }
+    // Drawn areas: their own outline, tinted by status; dashed until scanned.
+    for (const a of allAreas()) {
+      L.polygon(a.polygon, {                     // cleared ground recorded inside: outlined in the cleared colour
+        weight: 2, color: a.harvest ? CLEARED_COLOUR : "#264227", dashArray: a.scans?.length ? null : "5 5", bubblingMouseEvents: false,
+        fillColor: STATUS_COLOUR[a.status] || "#8c8d89", fillOpacity: a.scans?.length ? 0.16 : 0.05,
+      }).on("click", () => { if (!drawing) selectFrame(a.id); }).addTo(frameLayer);
+    }
+    if (drawing) hint("Press and drag around the area, then let go");
   }
 
   function onMapClick(e) {
+    if (drawing || Date.now() - drewAt < 600) return;        // the click that ends a drawing
     const id = frameId(e.latlng.lat, e.latlng.lng);
     if (!inRegion(id)) return toast("That's outside the area this map covers.");
     if (map.getZoom() < C.MIN_FRAME_ZOOM) {
@@ -408,13 +720,14 @@
     selectFrame(id);
   }
 
-  // An n x n grid of one-character codes, painted as a tiny picture.
-  function gridPicture(codes, n, colours) {
+  // A rows x cols grid of one-character codes, painted as a tiny picture ("x" = outside a drawn area: clear).
+  function gridPicture(codes, rows, cols, colours) {
     const cv = document.createElement("canvas");
-    cv.width = cv.height = n;
+    cv.width = cols;
+    cv.height = rows;
     const ctx = cv.getContext("2d");
-    const img = ctx.createImageData(n, n);
-    for (let k = 0; k < n * n; k++) {
+    const img = ctx.createImageData(cols, rows);
+    for (let k = 0; k < rows * cols; k++) {
       const c = colours[codes[k]];
       if (c) img.data.set(c, k * 4);
     }
@@ -443,7 +756,8 @@
     }
     const ha = newer.cell_ha || older.cell_ha || 0;
     return {
-      codes, older: older.season, newer: newer.season,
+      codes, older: seasonLabel(keyOf(older)), newer: seasonLabel(keyOf(newer)),
+      mixed: isLandsat(keyOf(older)) !== isLandsat(keyOf(newer)),   // Landsat vs Sentinel-2
       ha: { cleared: tally.c * ha, spread: tally.n * ha, still: tally.s * ha, unknown: tally.u * ha },
     };
   }
@@ -456,15 +770,19 @@
     state.change = null;
     const s = state.sel;
     if (!s) return;
-    const b = box(frameBounds(s.frame));
+    const pb = placeBounds(s.frame);
+    if (!pb) return;
+    const b = box(pb);
     const sc = state.scan;
     if (sc?.grid?.codes) {
       if (state.compare?.grid) state.change = compareScans(state.compare, sc);
+      const g = sc.grid, rows = g.rows || g.n, cols = g.cols || g.n;
+      const gb = g.bounds ? box({ s: g.bounds[0], w: g.bounds[1], n: g.bounds[2], e: g.bounds[3] }) : b;
       const pic = state.change
-        ? gridPicture(state.change.codes, sc.grid.n, CHANGE)
-        : gridPicture(sc.grid.codes, sc.grid.n, DENSITY);
-      gridImage = L.imageOverlay(pic, b, { pane: "grid", className: "pixelated", interactive: false }).addTo(map);
-      if (!state.change) {
+        ? gridPicture(state.change.codes, rows, cols, CHANGE)
+        : gridPicture(g.codes, rows, cols, DENSITY);
+      gridImage = L.imageOverlay(pic, gb, { pane: "grid", className: "pixelated", interactive: false }).addTo(map);
+      if (!state.change && !isLandsat(s.season)) {     // history maps are not for sending crews
         for (const p of sc.plots || []) {
           L.circleMarker([p.lat, p.lon], {
             radius: 6, weight: 2, color: "#fafbf1",
@@ -473,24 +791,36 @@
         }
       }
     }
-    outline = L.rectangle(b, { interactive: false, color: "#264227", weight: 3, fill: false }).addTo(map);
+    const hvs = state.harvest?.entries || [];
+    for (const c of hvs.flatMap((e) => e.clearings)) {            // cleared ground the crews walked
+      L.polygon(c.boundary, { interactive: false, color: CLEARED_COLOUR, weight: 2.5, dashArray: "6 4", fill: false }).addTo(plotLayer);
+    }
+    for (const c of hvs.flatMap((e) => e.waiting_for_review || [])) {
+      if (c.boundary?.length > 2) L.polygon(c.boundary, { interactive: false, color: "#8c8d89", weight: 2, dashArray: "2 5", fill: false }).addTo(plotLayer);
+    }
+    const a = isArea(s.frame) ? areaInfo(s.frame) : null;
+    outline = (a?.polygon ? L.polygon(a.polygon, { interactive: false, color: "#264227", weight: 3, fill: false })
+      : L.rectangle(b, { interactive: false, color: "#264227", weight: 3, fill: false })).addTo(map);
   }
 
   // ------------------------------------------------------------------- 8. panel
   function render() {
     $("panel").classList.toggle("collapsed", state.collapsed);
     $("panel-body").innerHTML = state.sel ? areaView(state.sel) : homeView();
+    syncSheet();
   }
 
   function homeView() {
     const recent = state.recent.slice(0, 6);
     let h = `<p class="eyebrow">Prosopis map</p><h1>Where is the Prosopis?</h1><div class="more">
-      <p>Zoom in until squares appear, then tap one. Each square is about 11 × 11 km.</p>
-      <button class="btn" data-act="locate">Use my location</button>`;
+      <p>Zoom in until squares appear, then tap one. Each square is about 11 × 11 km.${VIEW ? "" :
+        " Or draw around exactly the place you want."}</p>
+      <button class="btn" data-act="locate">Use my location</button>
+      ${VIEW ? "" : `<button class="btn ghost" data-act="draw">Draw an area</button>`}${howTo()}`;
     if (state.outbox.length) {
       h += `<h2>Scans in progress</h2><ul class="recent">${state.outbox.map((j) =>
-        `<li><button data-act="open" data-f="${esc(j.frame)}" data-s="${j.season}">
-          <span>${esc(frameName(j.frame))} · ${j.season}</span><span>${j.sent ? "scanning" : "waiting to send"}</span></button></li>`).join("")}</ul>`;
+        `<li><button data-act="open" data-f="${esc(j.frame)}" data-s="${j.season ?? ""}">
+          <span>${esc(frameName(j.frame))} · ${j.kind === "landsat" ? "Landsat history" : j.season}</span><span>${j.sent ? "scanning" : "waiting to send"}</span></button></li>`).join("")}</ul>`;
     }
     const hj = state.hjob;
     if (hj) {
@@ -500,18 +830,35 @@
     if (recent.length) {
       h += `<h2>Opened recently · work offline</h2><ul class="recent">${recent.map((r) =>
         `<li><button data-act="open" data-f="${esc(r.frame)}" data-s="${r.season}">
-          <span>${esc(frameName(r.frame))} · ${r.season}</span><span>${esc(STATUS[r.status]?.label || "")}</span></button></li>`).join("")}</ul>`;
+          <span>${esc(frameName(r.frame))} · ${esc(seasonLabel(r.season))}</span><span>${esc(isLandsat(r.season) ? STATUS.history.label : STATUS[r.status]?.label || "")}</span></button></li>`).join("")}</ul>`;
     }
     return h + `</div>`;
+  }
+
+  // How to move the map, for a finger or for a mouse and keyboard.
+  function howTo() {
+    const touch = !!window.matchMedia?.("(pointer: coarse)").matches;
+    const tips = touch
+      ? ["Pinch with two fingers to zoom in or out.", "Drag with one finger to move the map.",
+         "Double-tap to zoom in on a spot.", "Tap a dot or a square to open it."]
+      : ["Scroll, or pinch on a trackpad, to zoom in or out.", "Drag to move the map. Double-click to zoom in.",
+         "Hold Shift and drag a box to zoom straight to it.", "Keys: + and − zoom, the arrows move.",
+         "Click a dot or a square to open it."];
+    return `<details class="tips"${touch ? "" : " open"}><summary>Moving the map</summary><ul>${tips.map((t) => `<li>${t}</li>`).join("")}
+      <li>The scale at the bottom left shows the distance at this zoom.</li></ul></details>`;
   }
 
   function areaView(s) {
     const sc = state.scan;
     const st = statusOf(sc);
-    const job = findJob(s.frame, s.season);
-    const scanned = state.index?.frames?.[s.frame]?.scans || [];
+    const job = findJob(s.frame, s.season), ljob = findLandsatJob(s.frame);
+    const drawn = isArea(s.frame), info = drawn ? areaInfo(s.frame) : null;
+    const fr = (drawn ? state.index?.areas?.[s.frame] : state.index?.frames?.[s.frame]) || {};
+    const scanned = fr.scans || [];
+    const landsat = (fr.landsat || []).map((y) => `L${y}`);
+    const tooBig = drawn && info?.box_ha > C.AREA_MAX_HA;
 
-    let h = `<p class="eyebrow">Area ${esc(s.frame)}</p><h1>${esc(frameName(s.frame))}</h1>`;
+    let h = `<p class="eyebrow">${drawn ? "Drawn area" : `Area ${esc(s.frame)}`}</p><h1>${esc(frameName(s.frame))}</h1>`;
     if (state.loading && !sc) h += `<p class="small"><span class="spin"></span>Loading…</p>`;
     h += `<div class="status status-${st.code}">
       <strong>${STATUS[st.code].label}${sc?.demo ? '<span class="demo-tag">DEMO</span>' : ""}</strong>
@@ -519,31 +866,50 @@
       ${st.reasons.length ? `<ul>${st.reasons.map((r) => `<li>${esc(r)}</li>`).join("")}</ul>` : ""}
     </div><div class="more">`;
 
+    if (drawn) h += areaFacts(info, tooBig);
     if (job) h += pendingBox(job);
+    if (ljob) h += pendingBox(ljob);
     const fresh = freshness(s.frame, sc);
     if (fresh) h += `<p class="small">${esc(fresh)}</p>`;
     if (sc?.grid) h += state.change ? changeFigures(state.change) : densityFigures(sc);
 
-    if (!VIEW || scanned.length) {
+    if (!VIEW || scanned.length || landsat.length) {
       h += `<label for="season">Season</label>
-        <select id="season" data-act="season">${seasonOptions(s.season, scanned)}</select>`;
+        <select id="season" data-act="season">${seasonOptions(s.season, scanned, landsat)}</select>`;
     }
-    if (!VIEW) h += `<button class="btn" data-act="scan" ${job ? "disabled" : ""}>${sc ? "Scan again" : "Scan this season"}</button>`;
+    if (!VIEW && !isLandsat(s.season)) {
+      h += `<button class="btn" data-act="scan" ${job || tooBig ? "disabled" : ""}>${sc ? "Scan again"
+        : drawn ? "Scan this area" : "Scan this season"}</button>`;
+    }
 
-    const others = scanned.filter((y) => y !== s.season);
+    const others = [...scanned, ...landsat].filter((y) => y !== s.season);
     if (sc && others.length) {
       h += `<label for="compare">Compare with</label><select id="compare" data-act="compare">
         <option value="">No comparison</option>
-        ${others.map((y) => `<option value="${y}" ${y === s.compare ? "selected" : ""}>${y} season</option>`).join("")}
+        ${others.map((y) => `<option value="${y}" ${y === s.compare ? "selected" : ""}>${esc(seasonLabel(y))} season</option>`).join("")}
       </select>`;
     }
-    if (sc?.plots?.length && !state.change) {
+    if (sc?.plots?.length && !state.change && !isLandsat(s.season)) {
       const what = sc.plots[0].kind === "check" ? "check points" : "crew plots";
       h += `<button class="btn ghost" data-act="gpx">Download ${what} for GPS (${sc.plots.length})</button>`;
     }
+    if (!drawn) h += landsatBlock(s, ljob);      // the Landsat history works on frames for now
+    h += harvestBlock(s);
     h += heightBlock(s);
     if (sc) h += scanDetails(sc);
+    if (drawn && !VIEW && !scanned.length && !job) h += `<button class="link" data-act="delarea">Delete this drawing</button>`;
     return h + `<button class="link" data-act="close">← Choose another area</button></div>`;
+  }
+
+  // A drawn area: its size, how it is scanned, and a name to find it by.
+  function areaFacts(a, tooBig) {
+    if (!a) return "";
+    return `<p class="small">${fmt(a.area_ha)} ha drawn. Scanned as Mbaabu et al. (2019) did: every satellite image
+      over the whole area is stitched into one picture per season, then the model runs once over it.</p>${tooBig
+      ? `<p class="small warn">Too big for one scan: the box around it is ${fmt(a.box_ha)} ha, and one scan covers up to
+        ${fmt(C.AREA_MAX_HA)} ha. Draw a smaller area, or two.</p>` : ""}${VIEW ? "" :
+      `<label for="aname">Name (optional)</label>
+      <input id="aname" data-act="aname" maxlength="60" value="${esc(a.name || "")}" placeholder="e.g. Loboi east">`}`;
   }
 
   function densityFigures(sc) {
@@ -561,7 +927,8 @@
   }
 
   function changeFigures(ch) {
-    return `<p class="small">Change from the ${ch.older} season to the ${ch.newer} season, cell by cell.</p>
+    return `<p class="small">Change from the ${ch.older} season to the ${ch.newer} season, cell by cell.${ch.mixed
+      ? " These come from different satellites, so part of the difference is the sensor. For the spread, compare Landsat years with each other." : ""}</p>
     <dl class="figures">
       <dt><span class="sw" style="background:${css(CHANGE.c)}"></span>Cleared</dt><dd>${fmt(ch.ha.cleared)} ha</dd>
       <dt><span class="sw" style="background:${css(CHANGE.n)}"></span>New spread</dt><dd>${fmt(ch.ha.spread)} ha</dd>
@@ -570,20 +937,54 @@
     </dl>`;
   }
 
-  function seasonOptions(selected, scanned) {
+  function seasonOptions(selected, scanned, landsat = []) {
     const top = state.index?.latest_season || new Date().getFullYear();
     let o = "";
     for (let y = top; y >= C.OLDEST_SEASON; y--) {
       if (VIEW && !scanned.includes(y)) continue;   // only the seasons there is a map for
       o +=`<option value="${y}" ${y === selected ? "selected" : ""}>${y} season${scanned.includes(y) && !VIEW ? " · scanned" : ""}</option>`;
     }
-    return o;
+    if (!landsat.length) return o;
+    return `<optgroup label="Sentinel-2">${o}</optgroup><optgroup label="Landsat history">${landsat.map((y) =>
+      `<option value="${y}" ${y === selected ? "selected" : ""}>${yearOf(y)} season · Landsat</option>`).join("")}</optgroup>`;
+  }
+
+  // The Landsat history: every year since 1984 with clear images, mapped in one long run.
+  // It shows how the infestation spread, which is evidence for buyers and funders.
+  function landsatBlock(s, ljob) {
+    const hist = state.history?.frame === s.frame ? state.history : null;
+    const years = (hist?.years || []).slice().sort((a, b) => b.season - a.season);
+    if (VIEW && !years.length) return "";
+    let h = `<h2>History since 1984</h2>`;
+    if (years.length) {
+      const skipped = Object.keys(hist.skipped || {}).length;
+      h += `<p class="small">Mapped from Landsat for ${years.length} years (${years[years.length - 1].season}–${years[0].season})${
+        hist.created ? `, ${when(hist.created)}` : ""}. Pick a year under Season, or compare one with today's map.</p>
+        <details><summary>Prosopis by year</summary><dl class="figures">${years.map((y) =>
+          `<dt>${y.season}${y.status === "cannot" ? " · can't judge" : y.few_images ? " · few images" : ""}</dt><dd>${
+            y.status === "cannot" ? "–" : `${fmt(y.area_ha?.low)}–${fmt(y.area_ha?.high)} ha`}</dd>`).join("")}</dl>${
+          skipped ? `<p class="small">${skipped} years had no clear dry- and wet-season images and were skipped.</p>` : ""}
+          <p class="small">"Can't judge": too little clear ground, or land unlike what the model learned from.
+          "Few images": one clear scene in the dry or the wet season. Before 2000 Baringo has only a handful of Landsat 5
+          images and the model learned from 2002–2016, so read the 1980s and 1990s as rough. Single years also swing
+          with the rains: trust the trend over several years more than any one year.</p></details>`;
+    } else if (hist?.failed) {
+      h += `<p class="small">The last Landsat history run failed: ${esc(hist.message)}</p>`;
+    } else {
+      h += `<p class="small">Maps this area from Landsat for every year since 1984 that has clear images,
+        so the spread can be shown year by year.</p>`;
+    }
+    if (!VIEW) {
+      h += `<button class="btn ghost" data-act="landsat" ${ljob ? "disabled" : ""}>${years.length ? "Run Landsat history again" : "Scan Landsat history"}</button>
+        <p class="small">Takes about an hour (a Sentinel-2 scan takes 5–15 minutes). You can close this page meanwhile.</p>`;
+    }
+    return h;
   }
 
   function scanDetails(sc) {
     const im = sc.images || {};
     return `<details><summary>Scan details</summary><dl>
-      <dt>Images</dt><dd>${esc(im.sensor)}, ${esc(im.n_scenes ?? "?")} scenes</dd>
+      <dt>Images</dt><dd>${esc(im.sensor)}, ${esc(im.n_scenes ?? "?")} ${im.n_tiles ? `dates (${esc(im.n_tiles)} scenes stitched)` : "scenes"}</dd>
       <dt>Dry season</dt><dd>${day(im.dry?.[0])} – ${day(im.dry?.[1])}</dd>
       <dt>Wet season</dt><dd>${day(im.wet?.[0])} – ${day(im.wet?.[1])}</dd>
       <dt>Model</dt><dd>${esc(sc.model?.id)}</dd>
@@ -600,6 +1001,16 @@
       return `<div class="pending"><span class="spin"></span><strong>Scan saved, waiting to send.</strong>
         ${navigator.onLine ? esc(j.error || "Sending…") : "You're offline. It sends by itself when the connection is back."}
         <button class="link" data-act="cancel" data-id="${esc(j.id)}">Cancel</button></div>`;
+    }
+    if (j.kind === "landsat") {
+      return `<div class="pending"><span class="spin"></span><strong>Mapping every Landsat year…</strong>
+        Asked ${when(j.at)} (${mins} min ago). Usually about an hour. You can close this page;
+        the years will be here when you come back.${mins > 150 ? " This is taking longer than usual." : ""}</div>`;
+    }
+    if (j.kind === "area") {
+      return `<div class="pending"><span class="spin"></span><strong>Stitching and scanning…</strong>
+        Asked ${when(j.at)} (${mins} min ago). Usually 5–30 minutes; big areas take longer. You can close this page;
+        the result will be here when you come back.${mins > 90 ? " This is taking longer than usual." : ""}</div>`;
     }
     return `<div class="pending"><span class="spin"></span><strong>Scanning…</strong>
       Asked ${when(j.at)} (${mins} min ago). Usually 5–15 minutes. You can close this page;
@@ -619,17 +1030,20 @@
 
   // Selecting an area.
   async function selectFrame(id, season, compare) {
-    const fr = state.index?.frames?.[id];
+    if (drawing) stopDrawing();
+    if (!placeBounds(id)) return toast("That drawn area isn't on this phone yet.");
+    const fr = isArea(id) ? state.index?.areas?.[id] : state.index?.frames?.[id];
     season = season || fr?.scans?.[0] || state.index?.latest_season || new Date().getFullYear();
-    if (VIEW && fr?.scans?.length && !fr.scans.includes(season)) season = fr.scans[0];
+    const have = isLandsat(season) ? fr?.landsat?.includes(yearOf(season)) : fr?.scans?.includes(season);
+    if (VIEW && fr?.scans?.length && !have) season = fr.scans[0];
     state.sel = { frame: id, season, compare: compare || null };
-    state.scan = state.compare = state.height = null;
+    state.scan = state.compare = state.height = state.history = null;
     state.collapsed = false;
     saveSelection();
     drawSelection();
     render();
     drawFrames();
-    const b = box(frameBounds(id));
+    const b = box(placeBounds(id));
     if (map.getZoom() < C.MIN_FRAME_ZOOM || !map.getBounds().contains(b)) {
       const below = window.innerWidth < 900 ? $("panel").offsetHeight : 0;
       map.fitBounds(b, { paddingTopLeft: [20, 20], paddingBottomRight: [20, below + 20] });
@@ -642,7 +1056,7 @@
     if (!s) return;
     state.loading = true;
     render();
-    let scan = null, compare = null, height = null;
+    let scan = null, compare = null, height = null, history = null, harvest = null;
     try {
       scan = await loadScan(s.frame, s.season);
       compare = s.compare && scan ? await loadScan(s.frame, s.compare) : null;
@@ -650,10 +1064,14 @@
       if (!(e instanceof SignedOut)) toast("Couldn't load this area. Showing what's saved on this phone.");
     }
     height = await loadHeight(s.frame);
+    history = await loadHistory(s.frame);
+    harvest = await loadHarvest(s.frame);
     if (state.sel !== s) return;              // they picked something else meanwhile
     state.scan = scan;
     state.compare = compare;
     state.height = height;
+    state.history = history;
+    state.harvest = harvest;
     state.loading = false;
     if (scan) keep(scan);
     drawSelection();
@@ -661,7 +1079,7 @@
   }
 
   function closeArea() {
-    state.sel = state.scan = state.compare = state.height = null;
+    state.sel = state.scan = state.compare = state.height = state.history = state.harvest = null;
     saveSelection();
     drawSelection();
     render();
@@ -675,8 +1093,11 @@
       if (!el || el.tagName === "SELECT") return;
       const act = el.dataset.act;
       if (act === "locate") locate();
-      else if (act === "open") selectFrame(el.dataset.f, Number(el.dataset.s) || undefined);
+      else if (act === "open") selectFrame(el.dataset.f, parseSeason(el.dataset.s) || undefined);
       else if (act === "scan") requestScan(state.sel.frame, state.sel.season);
+      else if (act === "landsat") requestLandsat(state.sel.frame);
+      else if (act === "draw") startDrawing();
+      else if (act === "delarea") deleteArea(state.sel.frame);
       else if (act === "gpx") downloadGPX(state.scan);
       else if (act === "close") closeArea();
       else if (act === "cancel") cancelJob(el.dataset.id);
@@ -684,11 +1105,14 @@
       else if (act === "hpause") pauseHeight();
       else if (act === "hresume") resumeHeight();
       else if (act === "hcancel") cancelHeight();
+      else if (act === "lidar") showLidar(true, el.dataset.id);
+      else if (act === "hcompare") selectFrame(state.sel.frame, Number(el.dataset.after), Number(el.dataset.before));
     });
     body.addEventListener("change", (e) => {
-      const act = e.target.dataset.act, v = Number(e.target.value) || null;
+      const act = e.target.dataset.act, v = parseSeason(e.target.value);
       if (act === "season") selectFrame(state.sel.frame, v);
       if (act === "hmode") { state.hmode = e.target.value; store.set("hmode", state.hmode); }
+      if (act === "aname") renameArea(state.sel.frame, e.target.value);
       if (act === "compare") {
         state.sel.compare = v;
         saveSelection();
@@ -704,12 +1128,22 @@
   // ------------------------------------------------------------------- 9. scans
   // Every request goes into the outbox first and is saved on the phone, so
   // nothing is lost to a dropped connection or a reload.
-  const findJob = (f, s) => state.outbox.find((j) => j.frame === f && j.season === s);
+  const findJob = (f, s) => state.outbox.find((j) => j.kind !== "landsat" && j.frame === f && j.season === s);
+  const findLandsatJob = (f) => state.outbox.find((j) => j.kind === "landsat" && j.frame === f);
   const saveOutbox = () => store.set("outbox", state.outbox);
 
   function requestScan(frame, season) {
     if (findJob(frame, season)) return;
-    state.outbox.push({ id: uuid(), frame, season, at: new Date().toISOString(), sent: false, tries: 0 });
+    state.outbox.push({ id: uuid(), ...(isArea(frame) ? { kind: "area" } : {}), frame, season,
+                        at: new Date().toISOString(), sent: false, tries: 0 });
+    saveOutbox();
+    render();
+    flushOutbox();
+  }
+
+  function requestLandsat(frame) {
+    if (findLandsatJob(frame)) return;
+    state.outbox.push({ id: uuid(), kind: "landsat", frame, season: null, at: new Date().toISOString(), sent: false, tries: 0 });
     saveOutbox();
     render();
     flushOutbox();
@@ -733,7 +1167,9 @@
           else {
             await fetchJSON(C.API_URL.replace(/\/$/, "") + "/scan", {
               method: "POST", tries: 2, timeout: 15000,
-              body: JSON.stringify({ frame: j.frame, season: j.season, request_id: j.id }),
+              body: JSON.stringify(j.kind === "landsat" ? { frame: j.frame, sensor: "landsat", request_id: j.id }
+                : j.kind === "area" ? { area: areaPayload(j.frame), season: j.season, request_id: j.id }
+                : { frame: j.frame, season: j.season, request_id: j.id }),
             });
           }
           j.sent = true;
@@ -766,6 +1202,17 @@
     if (state.outbox.some((j) => !j.sent)) flushOutbox();
     let changed = false;
     for (const j of state.outbox.filter((x) => x.sent)) {
+      if (j.kind === "landsat") {
+        if (DEMO && Date.now() - Date.parse(j.sentAt) > 8000) demoHistory(j);
+        const hist = await loadHistory(j.frame, { fresh: true });
+        if (hist && hist.request_id === j.id) { finishLandsat(j, hist); changed = true; }
+        else if (Date.now() - Date.parse(j.at) > 48 * 3600e3) {
+          state.outbox = state.outbox.filter((x) => x !== j);
+          toast(`No Landsat history for ${frameName(j.frame)} after 2 days. Please ask again.`, 6000);
+          changed = true;
+        }
+        continue;
+      }
       if (DEMO && Date.now() - Date.parse(j.sentAt) > 8000) {
         store.set(`demo:${j.frame}:${j.season}`, demoScan(j));
       }
@@ -801,6 +1248,20 @@
     }
   }
 
+  function finishLandsat(j, hist) {
+    state.outbox = state.outbox.filter((x) => x !== j);
+    saveOutbox();
+    const idx = state.index || (state.index = { frames: {} });
+    idx.frames = idx.frames || {};
+    const fr = idx.frames[j.frame] || (idx.frames[j.frame] = { scans: [] });
+    fr.landsat = (hist.years || []).map((y) => y.season).sort((a, b) => b - a);
+    fr.landsat_history = hist.created;
+    store.set("index", state.index);
+    toast(hist.failed ? `Landsat history failed for ${frameName(j.frame)}. Details in the area panel.`
+      : `Landsat history ready: ${frameName(j.frame)}, ${fr.landsat.length} years`, 6000);
+    if (state.sel?.frame === j.frame) { state.history = hist; render(); }
+  }
+
   // ------------------------------------------------------------ 10. tree height
   // "Estimate tree height" reads the free Meta/WRI canopy height map (an AI
   // estimate from 2018-2020 satellite photos) and sums it up per cell.
@@ -816,11 +1277,14 @@
   const saveHjob = () => store.set("hjob", state.hjob);
   let deviceCtl = null, hTimer = null;
 
+  const heightURL = (id) => `${C.DATA_URL}${isArea(id) ? "areas" : "scans"}/${id}/height.json`;
+
   async function loadHeight(frame) {
     const saved = store.get(`height:${frame}`, null);
-    if (!state.index?.frames?.[frame]?.height) return saved;
+    const fr = isArea(frame) ? state.index?.areas?.[frame] : state.index?.frames?.[frame];
+    if (!fr?.height) return saved;
     try {
-      const h = await fetchJSON(`${C.DATA_URL}scans/${frame}/height.json`, { tries: 2 });
+      const h = await fetchJSON(heightURL(frame), { tries: 2 });
       if (h) { keepHeight(h); return h; }
     } catch (e) { /* offline: use the saved copy */ }
     return saved;
@@ -836,7 +1300,7 @@
 
   // The numbers shown: over the cells mapped as Prosopis if there are enough, else the whole area.
   function heightSummary(h, sc) {
-    const g = h.grid, n = g.n * g.n, codes = sc?.grid?.codes;
+    const g = h.grid, n = (g.rows || g.n) * (g.cols || g.n), codes = sc?.grid?.codes;
     let cells = [];
     if (codes && codes.length === n) for (let i = 0; i < n; i++) if (codes[i] >= "1" && codes[i] <= "3") cells.push(i);
     const inProsopis = cells.length >= 20;
@@ -865,12 +1329,18 @@
         <dt>Middle half of cells</dt><dd>${m.lo != null ? `${m.lo}–${m.hi} m` : "–"}</dd>
         <dt>Ground under trees</dt><dd>${m.cover != null ? Math.round(m.cover) + "%" : "–"}</dd>
       </dl><p class="small">${m.inProsopis ? "In the cells mapped as Prosopis." : "Whole area."}
-        An AI estimate (Meta/WRI) from satellite photos of ${esc(photoDates(h))}: typically about
-        ${h.accuracy?.mae_m || HEIGHT_MAE} m off, not yet checked in Kenya. It counts every tree, not only Prosopis.${h.demo ? " Demo numbers." : ""}</p>`;
+        An AI estimate (Meta/WRI) from satellite photos of ${esc(photoDates(h))}. It counts every tree, not only Prosopis.
+        ${lidarCheck() ? "" : `Typically about ${h.accuracy?.mae_m || HEIGHT_MAE} m off, not yet checked in Kenya.`}${h.demo ? " Demo numbers." : ""}</p>`
+        + lidarLine(s);
     }
     if (j) return out + heightProgress(j);
     if (h) return out;
     if (VIEW) return "";                          // nothing to show, and no button to run it
+    if (isArea(s.frame)) {                        // drawn areas run on the cloud server only: big ones are big downloads
+      return out + `<p class="small">How tall the trees are, from a free 1 m satellite height map, for the drawn area.
+        Runs on the cloud server, about a minute plus a few seconds per 10,000 ha.</p>
+        <button class="btn ghost" data-act="height">Estimate tree height</button>`;
+    }
     const device = canDevice();
     if (!device && state.hmode === "device") state.hmode = "cloud";
     return out + `<p class="small">How tall the trees are, from a free 1 m satellite height map. About a minute.</p>
@@ -879,6 +1349,177 @@
         <option value="device" ${state.hmode === "device" ? "selected" : ""}>This device (about 11 MB, can pause)</option>
       </select>` : ""}
       <button class="btn ghost" data-act="height">Estimate tree height</button>`;
+  }
+
+
+  // --------------------------------------------------------- 10b. cleared ground
+  // Clearings the crews recorded (Kobo records, mapping/kobo.py), checked against the scans before and after:
+  // data/areas/<id>/harvest.json, made by mapping/harvest.py.
+  const CLEARED_COLOUR = "#b4451f";
+  const VERDICT = { "seen": "Cleared on the map", "not seen": "Not seen yet", "little before": "Little Prosopis before",
+    "can't tell": "Can't tell", "too small": "Too small to see" };
+  const pct = (x) => (x == null ? "–" : `${Math.round(100 * x)}%`);
+
+  async function loadHarvest(id) {
+    if (!isArea(id) || !state.index?.areas?.[id]?.harvest) return null;
+    const saved = store.get(`harvest:${id}`, null);
+    try {
+      const h = await fetchJSON(`${C.DATA_URL}areas/${id}/harvest.json?t=${Date.now()}`, { tries: 2 });
+      if (h) { store.set(`harvest:${id}`, h); return h; }
+    } catch (e) { /* offline: the saved copy */ }
+    return saved;
+  }
+
+  function harvestBlock(s) {
+    if (!state.harvest || state.harvest.area !== s.frame) return "";
+    return state.harvest.entries.map(harvestEntry).join("");
+  }
+
+  function harvestEntry(hv) {
+    const test = hv.source === "dummy";
+    let out = `<h2>Cleared ground${test ? ' <span class="badge warn">TEST DATA</span>' : ""}</h2>
+      <p class="small">${hv.clearings.length} clearing${hv.clearings.length === 1 ? "" : "s"} recorded at ${esc(hv.site)}
+      ${test ? "(made-up records for testing, not field data)" : "by the field team"}. Prosopis on the cleared ground,
+      as a share of its cells (dashed on the map):</p><table class="harvest"><tr><th>Finished</th><th>Size</th><th>Before</th><th>After</th><th></th></tr>`;
+    for (const c of hv.clearings) {
+      const b = c.sentinel2[c.before], last = [...c.after].reverse().find((y) => c.sentinel2[y]?.cells);
+      const a = last ? c.sentinel2[last] : null;
+      out += `<tr><td>${esc(monthName(c.date_cleared.slice(0, 7)))}</td><td>${c.ha} ha</td>
+        <td>${pct(b?.prosopis)} <span class="small">${c.before}</span></td>
+        <td>${pct(a?.prosopis)} <span class="small">${last || "–"}</span></td>
+        <td class="verdict v-${c.verdict.replace(/\W/g, "")}">${esc(VERDICT[c.verdict] || c.verdict)}
+        ${c.landsat_verdict ? `<br><span class="small">${c.landsat_verdict === c.verdict ? "Landsat agrees"
+          : `Landsat: ${esc(VERDICT[c.landsat_verdict] || c.landsat_verdict)}`}</span>` : ""}</td></tr>`;
+    }
+    out += `</table>`;
+    const c0 = hv.clearings.find((c) => c.verdict === "seen") || hv.clearings[0];          // the change worth showing
+    const last0 = c0 && [...c0.after].reverse().find((y) => hv.seasons_scanned.includes(y));
+    if (c0 && last0 && hv.seasons_scanned.includes(c0.before)) {
+      out += `<button class="link" data-act="hcompare" data-before="${c0.before}" data-after="${last0}">Show ${c0.before} against ${last0} on the map</button>`;
+    }
+    if (hv.waiting_for_review?.length) {
+      const nw = hv.waiting_for_review.length;
+      out += `<p class="small">${nw} more record${nw === 1 ? " waits" : "s wait"} for review
+        (${esc([...new Set(hv.waiting_for_review.flatMap((c) => c.flags || []))].join(", ").replace(/_/g, " ") || "held")}).</p>`;
+    }
+    return out + `<p class="small">Cleared on the map: its Prosopis share fell to half or less. Too small: under
+      ${hv.rules?.min_cells || 2} of the map's 1.2 ha cells. Can't tell: over half the cells unjudged. The scan is the one
+      tested on Baringo's 2016 map; it hasn't been checked on the ground here.</p>`;
+  }
+
+  // ------------------------------------------------------------- 11b. lidar
+  // Airborne lidar scans from the Global Canopy Atlas (data/lidar_sites.json, made by
+  // tools/lidar_check.py): where they are, the atlas's own height figures, the height map's
+  // figures over the same outline, and links. Nothing here is computed on our side: the
+  // picture is ESA's preview image, fetched only when someone asks for it.
+  const ESA_ITEMS = "https://catalog.maap.eo.esa.int/catalogue/collections/GCA/items";
+  const LIDAR_COLOUR = "#5b3f8c";
+  let lidarSvg = null;
+  const m1 = (x) => (x == null ? "–" : `${Number(x).toFixed(1)} m`);
+
+  async function loadLidar() {
+    state.lidar = store.get("lidar", null);
+    try {
+      const d = await fetchJSON(C.DATA_URL + "lidar_sites.json", { tries: 2 });
+      if (d) { state.lidar = d; store.set("lidar", d); }
+    } catch (e) { /* offline: keep the saved copy */ }
+    if (state.lidar && store.get("lidar_on", false)) showLidar(true);
+    if (state.sel && state.height) render();
+  }
+
+  // The short-woodland result, when the check has been run.
+  const lidarCheck = () => state.lidar?.compared?.short_woodland || null;
+
+  function lidarCentre(s) {
+    const pts = s.outline?.flat() || [[s.lat, s.lon]];
+    return [pts.reduce((a, p) => a + p[0], 0) / pts.length, pts.reduce((a, p) => a + p[1], 0) / pts.length];
+  }
+
+  function nearestLidar(sel) {
+    const pb = placeBounds(sel.frame);
+    if (!pb || !state.lidar) return null;
+    const lat = (pb.s + pb.n) / 2, lon = (pb.w + pb.e) / 2;
+    let best = null;
+    for (const s of state.lidar.sites) {
+      const km = map.distance([lat, lon], [s.lat, s.lon]) / 1000;
+      if (!best || km < best.km) best = { site: s, km };
+    }
+    return best;
+  }
+
+  function lidarLine(sel) {
+    const c = lidarCheck(), near = nearestLidar(sel);
+    if (!c && !near) return "";
+    const low = (x) => `${Math.abs(x).toFixed(1)} m ${x < 0 ? "too low" : "too high"}`;
+    return `<p class="small">${c ? `<b>Checked against airborne lidar</b> in ${c.scans} scans of short, open woodland nearby
+        (${esc(c.places.join(", "))}; flown ${c.lidar_years.join(" and ")}): over each whole scan the map read the average
+        height ${low(c.mean_bias_m)} and the tallest 1% ${low(c.p99_bias_m)}. It misses most small trees there, so read
+        these heights and the ground under trees as low. Not yet checked in Prosopis thickets.` : ""}
+        ${near ? ` Nearest lidar scan: ${esc(near.site.place)}, ${Math.round(near.km)} km away.` : ""}</p>
+      ${near ? `<button class="link" data-act="lidar" data-id="${esc(near.site.id)}">Show lidar sites</button>` : ""}`;
+  }
+
+  function lidarPopup(s) {
+    const c = s.chmv2;
+    return `<div class="lidar-pop"><b>Lidar scan · ${esc(s.place)}${s.country ? `, ${esc(s.country)}` : ""}</b><br>
+      Flown ${esc(s.flown)} · ${s.area_km2.toFixed(1)} km² · ${s.access === "open" ? "open data" : "closed data, summary only"}
+      <table><tr><th></th><th>Lidar</th><th>Height map</th></tr>
+        <tr><td>Average height</td><td>${m1(s.lidar.mean_m)}</td><td>${m1(c?.mean_m)}</td></tr>
+        <tr><td>Tallest 1%</td><td>${m1(s.lidar.p99_m)}</td><td>${m1(c?.p99_m)}</td></tr></table>
+      ${s.report ? `<a href="${esc(s.report)}" target="_blank" rel="noopener">Report (PDF)</a> · ` : ""}
+      <a href="${esc(state.lidar.source.url)}" target="_blank" rel="noopener">Global Canopy Atlas</a>
+      ${s.esa ? ` · <a href="${esc(s.esa)}" target="_blank" rel="noopener">Files at ESA</a>` : ""}<br>
+      <button class="link" data-lidar="${esc(s.id)}">Show the lidar picture</button>
+      <div class="small">${esc(s.dataset)}, via the Global Canopy Atlas (CC BY 4.0).</div></div>`;
+  }
+
+  // On: draw every scan's outline (and a dot, to find them zoomed out). focus = a scan id to zoom to.
+  function showLidar(on, focus) {
+    if (lidarLayer) { map.removeLayer(lidarLayer); lidarLayer = null; }
+    store.set("lidar_on", !!on);
+    lidarBtn?.classList.toggle("on", !!on);
+    if (!on) return;
+    if (!state.lidar) return toast("The lidar site list hasn't loaded yet. Try again in a moment.");
+    lidarLayer = L.layerGroup().addTo(map);
+    const opt = { pane: "lidar", renderer: lidarSvg || (lidarSvg = L.svg({ pane: "lidar" })), bubblingMouseEvents: false };
+    for (const s of state.lidar.sites) {
+      const pop = () => lidarPopup(s);
+      if (s.outline) L.polygon(s.outline, { ...opt, color: LIDAR_COLOUR, weight: 2, fillOpacity: 0.08 }).bindPopup(pop).addTo(lidarLayer);
+      L.circleMarker(lidarCentre(s), { ...opt, radius: 5, weight: 2, color: "#fafbf1", fillColor: LIDAR_COLOUR, fillOpacity: 1 })
+        .bindPopup(pop).addTo(lidarLayer);
+    }
+    const f = focus && state.lidar.sites.find((s) => s.id === focus);
+    if (f) map.fitBounds(f.outline ? L.latLngBounds(f.outline.flat()) : L.latLng(f.lat, f.lon).toBounds(4000), { maxZoom: 13 });
+  }
+
+  // ESA's preview image of the scan (public, about 40 KB), laid on the map over the scan's box.
+  async function lidarPicture(id, btn) {
+    const s = state.lidar?.sites.find((x) => x.id === id);
+    if (!s || !lidarLayer) return;
+    btn.disabled = true;
+    btn.textContent = "Looking at ESA…";
+    const get = async (u) => { const r = await fetch(u); return r.ok ? r.json() : null; };
+    try {
+      let item = s.esa ? await get(`${ESA_ITEMS}/${encodeURIComponent(s.esa.split("/").pop())}?httpAccept=application/geo%2Bjson`) : null;
+      if (!item && s.outline) {                    // not linked yet: look for it by place
+        const b = L.latLngBounds(s.outline.flat());
+        const found = await get(`${ESA_ITEMS}?bbox=${b.getWest()},${b.getSouth()},${b.getEast()},${b.getNorth()}&limit=10&httpAccept=application/geo%2Bjson`);
+        const overlap = (f) => { const [w, so, e, n] = f.bbox;
+          return Math.max(0, Math.min(e, b.getEast()) - Math.max(w, b.getWest())) * Math.max(0, Math.min(n, b.getNorth()) - Math.max(so, b.getSouth())); };
+        item = (found?.features || []).sort((x, y) => overlap(y) - overlap(x)).find((f) => overlap(f) > 0) || null;
+      }
+      const pic = item?.assets?.quicklook_png?.href;
+      if (!pic) {
+        btn.textContent = s.report ? "ESA hasn't published this scan's files yet; the report has a picture" : "No picture published yet";
+        return;
+      }
+      const [w, so, e, n] = item.bbox;
+      L.imageOverlay(pic, [[so, w], [n, e]], { pane: "lidar", opacity: 0.9, interactive: false }).addTo(lidarLayer);
+      btn.textContent = "Shown: white is bare ground, darker green is taller";
+    } catch (e) {
+      btn.disabled = false;
+      btn.textContent = "Couldn't reach ESA. Try again";
+    }
   }
 
   const heightPct = (j) => j.phase === "publishing" ? 95 : Math.round(100 * (j.done || 0) / (j.total || 1));
@@ -907,7 +1548,7 @@
 
   function startHeight(frame) {
     if (state.hjob) return toast("A tree-height estimate is already running.");
-    const mode = state.hmode === "device" && canDevice() ? "device" : "cloud";
+    const mode = state.hmode === "device" && canDevice() && !isArea(frame) ? "device" : "cloud";
     state.hjob = { id: uuid(), frame, mode, at: new Date().toISOString(),
                    phase: mode === "cloud" ? "sending" : "running", done: 0, total: 0 };
     saveHjob();
@@ -1006,14 +1647,16 @@
         if (DEMO) await sleep(500);
         else {
           await fetchJSON(`${API}/height`, { method: "POST", tries: 2, timeout: 15000,
-            body: JSON.stringify({ frame: j.frame, request_id: j.id }) });
+            body: JSON.stringify(isArea(j.frame) ? { area: areaPayload(j.frame), request_id: j.id }
+              : { frame: j.frame, request_id: j.id }) });
         }
         j.sentAt = new Date().toISOString();
         j.phase = "waiting";
       }
       j.offline = false;
       const p = DEMO ? demoProgress(j)
-        : await fetchJSON(`${API}/progress?job=height&request_id=${encodeURIComponent(j.id)}`, { tries: 1 });
+        : await fetchJSON(`${API}/progress?job=${isArea(j.frame) ? "area" : "height"}&request_id=${encodeURIComponent(j.id)}`,
+                          { tries: 1 });
       if (p) {
         j.done = p.done; j.total = p.total; j.step = p.step;
         j.phase = { waiting: "waiting", running: "running", done: "publishing", failed: "failed" }[p.state] || j.phase;
@@ -1022,7 +1665,7 @@
       if (j.phase === "publishing") {
         // The workflow has pushed; the site takes a minute to show the new file.
         const h = DEMO ? await demoHeight(j)
-          : await fetchJSON(`${C.DATA_URL}scans/${j.frame}/height.json?t=${Date.now()}`, { tries: 1 });
+          : await fetchJSON(`${heightURL(j.frame)}?t=${Date.now()}`, { tries: 1 });
         if (h && (DEMO || h.request_id === j.id)) return finishHeight(j, h);
       }
     } catch (e) {
@@ -1042,7 +1685,8 @@
     state.hjob = null;
     saveHjob();
     keepHeight(h);
-    const fr = state.index?.frames?.[j.frame];
+    const fr = isArea(j.frame) ? state.index?.areas?.[j.frame] || store.get(`area:${j.frame}`, null)
+      : state.index?.frames?.[j.frame];
     if (fr) fr.height = Object.keys(h.image_dates || {}).sort().at(-1) || true;
     if (state.sel?.frame === j.frame) state.height = h;
     render();
@@ -1074,13 +1718,19 @@
   // DEMO: a real precomputed estimate if this site has one, else made-up numbers.
   async function demoHeight(j) {
     let h = null;
-    try { h = await fetchJSON(`${C.DATA_URL}scans/${j.frame}/height.json`, { tries: 1 }); } catch (e) { /* none */ }
+    try { h = await fetchJSON(heightURL(j.frame), { tries: 1 }); } catch (e) { /* none */ }
     if (h) return { ...h, request_id: j.id, method: j.mode };
-    const n = 100, codes = state.scan?.frame === j.frame ? state.scan.grid?.codes : null;
+    const area = isArea(j.frame) ? areaInfo(j.frame) : null, b = placeBounds(j.frame), step = C.FRAME_DEG / 100;
+    const rows = Math.round((b.n - b.s) / step), cols = Math.round((b.e - b.w) / step);
+    const codes = state.scan?.frame === j.frame ? state.scan.grid?.codes : null;
     let seed = [...j.frame].reduce((a, ch) => (a * 31 + ch.charCodeAt(0)) >>> 0, 11);
     const rnd = () => ((seed = (seed * 1664525 + 1013904223) >>> 0) / 4294967296);
-    const g = { n, cover: [], tree_m: [], top_m: [] };
-    for (let i = 0; i < n * n; i++) {
+    const g = area ? { rows, cols, bounds: area.bounds, cover: [], tree_m: [], top_m: [] } : { n: cols, cover: [], tree_m: [], top_m: [] };
+    for (let i = 0; i < rows * cols; i++) {
+      if (area && !insidePolygon(b.n - (Math.floor(i / cols) + 0.5) * step, b.w + ((i % cols) + 0.5) * step, area.polygon)) {
+        g.cover.push(null); g.tree_m.push(null); g.top_m.push(null);
+        continue;
+      }
       const d = codes ? Number(codes[i]) % 9 : Math.floor(rnd() * 4);
       g.cover.push(Math.round(5 + d * 9 + rnd() * 8));
       g.tree_m.push(2 + Math.round(d * 0.7 + rnd() * 2));
@@ -1107,6 +1757,138 @@
     setTimeout(() => URL.revokeObjectURL(a.href), 10000);
   }
 
+  // ---------------------------------------------------------- drawing an area
+  // "Draw an area": press and drag around a place (one finger on a phone), let go, and the loop closes.
+  // The outline is simplified on screen, kept on the phone, and opened like a frame.
+  let drawing = false, drawPts = [], drawLine = null, drawPointer = null, drewAt = 0;
+
+  function startDrawing() {
+    if (VIEW) return;
+    if (drawing) return stopDrawing();
+    drawing = true;
+    map.dragging.disable();
+    map.doubleClickZoom.disable();
+    map.boxZoom.disable();
+    map.getContainer().classList.add("drawing");
+    if (drawBtn) drawBtn.textContent = "Cancel drawing";
+    hint("Press and drag around the area, then let go");
+    if (map.getZoom() < C.MIN_FRAME_ZOOM - 1) toast("Zoom in closer first, so the outline follows the ground you mean.", 5000);
+  }
+
+  function stopDrawing() {
+    drawing = false;
+    drawPts = [];
+    drawPointer = null;
+    if (drawLine) { map.removeLayer(drawLine); drawLine = null; }
+    map.dragging.enable();
+    map.doubleClickZoom.enable();
+    map.boxZoom.enable();
+    map.getContainer().classList.remove("drawing");
+    if (drawBtn) drawBtn.textContent = "Draw an area";
+    drawFrames();
+  }
+
+  function onDrawDown(e) {
+    if (!drawing || drawPointer !== null || e.button > 0 || e.target.closest?.(".leaflet-control")) return;
+    e.preventDefault();
+    drawPointer = e.pointerId;
+    try { map.getContainer().setPointerCapture(e.pointerId); } catch (err) { /* older browsers */ }
+    drawPts = [map.mouseEventToLatLng(e)];
+    drawLine = L.polyline(drawPts, { color: "#b4451f", weight: 3, interactive: false }).addTo(map);
+  }
+
+  function onDrawMove(e) {
+    if (!drawing || e.pointerId !== drawPointer || !drawLine) return;
+    e.preventDefault();
+    const ll = map.mouseEventToLatLng(e);
+    if (map.latLngToContainerPoint(drawPts[drawPts.length - 1]).distanceTo(map.latLngToContainerPoint(ll)) < 3) return;
+    drawPts.push(ll);
+    drawLine.addLatLng(ll);
+  }
+
+  function onDrawUp(e) {
+    if (!drawing || e.pointerId !== drawPointer) return;
+    e.preventDefault();
+    const pts = drawPts.slice();
+    drewAt = Date.now();
+    stopDrawing();
+    finishDrawing(pts);
+  }
+
+  function finishDrawing(latlngs) {
+    if (latlngs.length < 4) return toast("Draw a loop around the area: press, drag all the way round, and let go.", 5000);
+    const px = latlngs.map((ll) => map.latLngToLayerPoint(ll));
+    let simple = px;
+    for (let tol = 2; ; tol *= 1.6) {                  // simplify on screen, to at most 150 corners
+      simple = L.LineUtil.simplify(px, tol);
+      if (simple.length <= 150) break;
+    }
+    const poly = simple.map((p) => map.layerPointToLatLng(p)).map((ll) => [+ll.lat.toFixed(5), +ll.lng.toFixed(5)]);
+    const R = C.REGION;
+    if (poly.length < 3) return toast("Draw a loop around the area, not a line.", 5000);
+    if (poly.some(([la, lo]) => la < R.south || la > R.north || lo < R.west || lo > R.east)) {
+      return toast("Part of that is outside the area this map covers.", 5000);
+    }
+    const ha = polygonHa(poly);
+    if (ha < 5) return toast("That loop is very small. Draw around at least a few hectares.", 5000);
+    const step = C.FRAME_DEG / 100, lats = poly.map((p) => p[0]), lons = poly.map((p) => p[1]);
+    const snap = (v, f) => +(f(+(v / step).toFixed(6)) * step).toFixed(6);    // the 0.001 degree cell grid
+    const bounds = [snap(Math.min(...lats), Math.floor), snap(Math.min(...lons), Math.floor),
+                    snap(Math.max(...lats), Math.ceil), snap(Math.max(...lons), Math.ceil)];
+    const a = { id: newAreaId(), name: "", polygon: poly, bounds, area_ha: Math.round(ha),
+                box_ha: Math.round(boxHa(bounds)), created: new Date().toISOString() };
+    store.set(`area:${a.id}`, a);
+    selectFrame(a.id);
+  }
+
+  function newAreaId() {
+    const abc = "0123456789abcdefghijklmnopqrstuvwxyz";
+    const r = window.crypto?.getRandomValues ? crypto.getRandomValues(new Uint8Array(9))
+      : Array.from({ length: 9 }, () => Math.floor(Math.random() * 256));
+    return "A" + Array.from(r, (b) => abc[b % 36]).join("");
+  }
+
+  // Hectares inside a [lat, lon] loop (flat-earth sum around its middle latitude; within a few % here).
+  function polygonHa(poly) {
+    const k = Math.cos((poly.reduce((t, p) => t + p[0], 0) / poly.length) * Math.PI / 180) * 111.32;
+    let twice = 0;
+    for (let i = 0; i < poly.length; i++) {
+      const [y1, x1] = poly[i], [y2, x2] = poly[(i + 1) % poly.length];
+      twice += (x1 * k) * (y2 * 110.57) - (x2 * k) * (y1 * 110.57);
+    }
+    return Math.abs(twice / 2) * 100;
+  }
+  const boxHa = ([s, w, n, e]) => (n - s) * 110.57 * (e - w) * 111.32 * Math.cos(((s + n) / 2) * Math.PI / 180) * 100;
+
+  function insidePolygon(lat, lon, poly) {             // ray casting
+    let inside = false;
+    for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+      const [yi, xi] = poly[i], [yj, xj] = poly[j];
+      if ((yi > lat) !== (yj > lat) && lon < ((xj - xi) * (lat - yi)) / (yj - yi) + xi) inside = !inside;
+    }
+    return inside;
+  }
+
+  // What a scan request sends: the outline and name the phone has now.
+  function areaPayload(id) {
+    const a = areaInfo(id) || {};
+    return { id, name: a.name || "", polygon: a.polygon || [] };
+  }
+
+  function renameArea(id, name) {
+    const a = areaInfo(id);
+    if (!a) return;
+    store.set(`area:${id}`, { ...(store.get(`area:${id}`, null) || a), name: name.trim().slice(0, 60) });
+    render();
+    drawFrames();
+  }
+
+  function deleteArea(id) {
+    store.del(`area:${id}`);
+    closeArea();
+    toast("Drawing deleted.");
+  }
+
   function locate() {
     if (!navigator.geolocation) return toast("This device can't share its location.");
     toast("Finding your location…", 8000);
@@ -1131,30 +1913,32 @@
 
   // DEMO mode: a made-up scan, so the whole flow can be tried without a server.
   function demoScan(j) {
-    const n = 100;
+    const area = isArea(j.frame) ? areaInfo(j.frame) : null;
+    const b = placeBounds(j.frame), step = C.FRAME_DEG / 100;
+    const rows = Math.round((b.n - b.s) / step), n = Math.round((b.e - b.w) / step);   // n = columns
     let seed = [...(j.frame + j.season)].reduce((a, ch) => (a * 31 + ch.charCodeAt(0)) >>> 0, 7);
     const rnd = () => ((seed = (seed * 1664525 + 1013904223) >>> 0) / 4294967296);
-    const centre = 25 + rnd() * 50, width = 7 + rnd() * 8, cells = { 0: [], 1: [], 2: [], 3: [] };
+    const centre = n * (0.25 + rnd() * 0.5), width = 7 + rnd() * 8, cells = { 0: [], 1: [], 2: [], 3: [] };
     let codes = "";
-    for (let r = 0; r < n; r++) {
+    for (let r = 0; r < rows; r++) {
       const river = centre + 16 * Math.sin(r / 12);
       for (let c = 0; c < n; c++) {
         const v = Math.exp(-Math.abs(c - river) / width) + (rnd() - 0.5) * 0.25;
-        const ch = v > 0.9 ? "3" : v > 0.6 ? "2" : v > 0.33 ? "1" : "0";
+        let ch = v > 0.9 ? "3" : v > 0.6 ? "2" : v > 0.33 ? "1" : "0";
+        if (area && !insidePolygon(b.n - (r + 0.5) * step, b.w + (c + 0.5) * step, area.polygon)) ch = "x";
         codes += ch;
-        cells[ch].push(r * n + c);
+        if (ch !== "x") cells[ch].push(r * n + c);
       }
     }
-    const b = frameBounds(j.frame);
-    const ha = 111.32 * Math.cos(((b.s + b.n) / 2) * Math.PI / 180) * 110.57 * C.FRAME_DEG ** 2 / (n * n) * 100;
+    const ha = 111.32 * Math.cos(((b.s + b.n) / 2) * Math.PI / 180) * 110.57 * step ** 2 * 100;
     const total = (cells[1].length + cells[2].length + cells[3].length) * ha;
     const plots = [];
     for (const [ch, name] of [["3", "thick"], ["2", "medium"], ["1", "thin"], ["0", "none"]]) {
       for (let k = 0; k < 7 && cells[ch].length; k++) {
         const i = cells[ch][Math.floor(rnd() * cells[ch].length)];
         plots.push({ id: `C${pad(plots.length + 1, 2)}`, class: name, kind: "check",
-          lat: +(b.n - (Math.floor(i / n) + 0.5) * C.FRAME_DEG / n).toFixed(5),
-          lon: +(b.w + ((i % n) + 0.5) * C.FRAME_DEG / n).toFixed(5) });
+          lat: +(b.n - (Math.floor(i / n) + 0.5) * step).toFixed(5),
+          lon: +(b.w + ((i % n) + 0.5) * step).toFixed(5) });
       }
     }
     return {
@@ -1165,8 +1949,29 @@
       applicability: 0.9, status: "scout", status_reasons: ["This region has not been checked on the ground yet."],
       cell_ha: ha, area_ha: { prosopis: total, low: total * 0.86, high: total * 1.14 },
       density_ha: { thick: cells[3].length * ha, medium: cells[2].length * ha, thin: cells[1].length * ha },
-      grid: { n, codes }, plots,
+      grid: area ? { rows, cols: n, bounds: area.bounds, codes } : { n, codes }, plots,
+      ...(area ? { area: { id: area.id, name: area.name, polygon: area.polygon, bounds: area.bounds,
+                           area_ha: area.area_ha, box_ha: area.box_ha } } : {}),
     };
+  }
+
+  // DEMO mode: a made-up Landsat history (the years Baringo has images for), stored like real scans.
+  function demoHistory(j) {
+    const latest = state.index?.latest_season || new Date().getFullYear() - 1;
+    const want = [1985, 1986, 1987, 1995];
+    for (let y = 2000; y <= latest; y++) want.push(y);
+    const years = [];
+    for (const y of want) {
+      const sc = demoScan({ id: j.id, frame: j.frame, season: y });
+      sc.images.sensor = "Landsat C2 L2";
+      sc.model = { id: "prosopis_ls_v1", trained_on: "Baringo, Eschen et al. 2021 labels (2002, 2009, 2016)" };
+      sc.plots = [];
+      store.set(`demo:${j.frame}:L${y}`, sc);
+      addToIndex(sc);
+      years.push({ season: y, status: sc.status, area_ha: sc.area_ha });
+    }
+    store.set(`demohistory:${j.frame}`, { demo: true, request_id: j.id, frame: j.frame, sensor: "Landsat C2 L2",
+      created: new Date().toISOString(), years, skipped: { 1988: "No usable images", 1990: "No usable images" } });
   }
 
   // ------------------------------------------------------------------- 12. start
@@ -1186,10 +1991,14 @@
     drawFrames();
 
     const want = readHash() || store.get("sel", null);
-    if (want && frameBounds(want.frame)) selectFrame(want.frame, want.season, want.compare);
-    else render();
+    if (want && placeBounds(want.frame)) selectFrame(want.frame, want.season, want.compare);
+    else {
+      if (want && isArea(want.frame)) pendingWant = want;
+      render();
+    }
 
     loadIndex();
+    loadLidar();
     if (!VIEW) {
       flushOutbox();
       schedulePoll(3000);
@@ -1210,6 +2019,6 @@
   }
 
   // Exposed for testing in the browser console only.
-  window.__riziki = { frameId, frameBounds, compareScans, heightSummary, state };
+  window.__riziki = { frameId, frameBounds, compareScans, heightSummary, state, get map() { return map; } };
   start();
 })();

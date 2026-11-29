@@ -145,7 +145,20 @@ details dt { color: var(--muted); } details dd { margin: 0; word-break: break-wo
   background: rgba(250, 251, 241, .95); color: var(--olive); font-size: 14px; padding: 6px 12px;
   border: 1px solid #cfcdb8; border-radius: 16px; pointer-events: none; white-space: nowrap;
 }
-@media (min-width: 900px) { .hint { left: calc((100% - var(--side)) / 2); } }
+/* Zooming out past Kenya (app.js zoomLook): the map pictures fade and a note shows at the top. */
+.leaflet-tile-pane { transition: opacity .4s ease; }
+.hint.note {
+  white-space: normal; width: max-content; max-width: min(440px, calc(100% - 150px)); text-align: center;
+  font: 600 19px/1.25 var(--serif); padding: 8px 16px; animation: note-in .6s ease;
+}
+@keyframes note-in { from { opacity: 0; transform: translate(-50%, -6px); } to { opacity: 1; transform: translate(-50%, 0); } }
+@media (prefers-reduced-motion: reduce) { .leaflet-tile-pane { transition: none; } .hint.note { animation: none; } }
+
+/* Scale bar, and on phones the scale and map credits sit just above the bottom sheet (app.js syncSheet). */
+.leaflet-control-scale-line { background: rgba(250, 251, 241, .85); border-color: var(--olive); color: var(--olive); }
+@media (max-width: 899px) { .leaflet-bottom { bottom: var(--sheet, 0px); } }
+details.tips ul { margin: 4px 0 8px; padding-left: 18px; }
+details.tips li { margin: 3px 0; }
 
 .toast {
   position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); z-index: 2000;
@@ -162,3 +175,29 @@ details dt { color: var(--muted); } details dd { margin: 0; word-break: break-wo
   width: 100%; min-height: 46px; padding: 0 12px; font: 16px var(--sans); color: var(--text);
   background: var(--paper); border: 1px solid #cfcdb8; border-radius: 2px;
 }
+
+/* Drawing an area: the map stops panning and takes the finger or mouse as a pen. */
+.leaflet-container.drawing, .leaflet-container.drawing * { cursor: crosshair !important; touch-action: none !important; }
+#panel input[type="text"], #panel input:not([type]) {
+  width: 100%; min-height: 46px; padding: 0 12px; font: 16px var(--sans); color: var(--text);
+  background: var(--paper); border: 1px solid #cfcdb8; border-radius: 2px; box-sizing: border-box;
+}
+.small.warn { color: #b4451f; font-weight: 600; }
+
+/* Lidar sites (Global Canopy Atlas) */
+.map-btn.on { background: var(--olive); color: var(--paper); }
+.lidar-pop { font-size: 13px; line-height: 1.4; }
+.lidar-pop table { border-collapse: collapse; margin: 6px 0; }
+.lidar-pop th, .lidar-pop td { padding: 2px 10px 2px 0; text-align: left; font-weight: normal; }
+.lidar-pop th { color: #6b6a55; }
+.lidar-pop .small { margin-top: 4px; color: #6b6a55; }
+
+/* Cleared ground (mapping/harvest.py) */
+.badge { display: inline-block; font: 700 11px var(--sans); letter-spacing: .06em; padding: 2px 6px; border-radius: 3px; vertical-align: middle; }
+.badge.warn { background: #b4451f; color: #fff; }
+table.harvest { border-collapse: collapse; width: 100%; font-size: 14px; margin: 6px 0 8px; }
+table.harvest th { text-align: left; font-weight: 600; color: #6b6a55; padding: 4px 6px 4px 0; border-bottom: 1px solid #cfcdb8; }
+table.harvest td { padding: 5px 6px 5px 0; vertical-align: top; border-bottom: 1px solid #e6e4d2; }
+table.harvest .verdict { font-weight: 600; }
+table.harvest .v-seen { color: #264227; }
+table.harvest .v-notseen { color: #b4451f; }

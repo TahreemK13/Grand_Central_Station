@@ -4,13 +4,13 @@
  *   /api/ requests    straight to the server, never saved (scan requests, progress, height tiles)
  *   the page itself   network first (so sign-in checks still happen), saved copy if offline
  *   data/ files       network first with a timeout, saved copy if slow or offline
- *   map tiles         saved copy if under a week old, otherwise network; keeps the last 600
+ *   map tiles         saved copy if under a week old, otherwise network; keeps about the last 600
  *   everything else   saved copy at once, refreshed in the background for next time
  *
  * Bump VERSION whenever you change any file in FILES, so phones pick it up.
  * (tools/build_site.py stamps it with a hash of those files, so a built copy needs no bump.)
  */
-const VERSION = "v4-396971fb";
+const VERSION = "v8-d8d3d31a";
 const SHELL = "riziki-shell-" + VERSION;
 const DATA = "riziki-data";
 const TILES = "riziki-tiles";
@@ -23,8 +23,9 @@ const FILES = [
   "vendor/leaflet/images/layers.png", "vendor/leaflet/images/layers-2x.png",
   "vendor/leaflet/images/marker-icon.png", "vendor/leaflet/images/marker-icon-2x.png",
   "vendor/leaflet/images/marker-shadow.png",
-  "fonts/cormorant-garamond-latin-600-normal.woff2",
+  "fonts/cormorant-garamond-latin-600-normal.woff2", "geo/kenya.json",
 ];
+const TILE_HOSTS = /(^|\.)(tile\.openstreetmap\.org|basemaps\.cartocdn\.com)$/;
 
 self.addEventListener("install", (e) => {
   e.waitUntil(caches.open(SHELL).then((c) => c.addAll(FILES)).then(() => self.skipWaiting()));
@@ -45,7 +46,7 @@ self.addEventListener("fetch", (e) => {
   if (url.origin === self.location.origin && url.pathname.includes("/api/")) return;
   if (req.mode === "navigate") e.respondWith(networkFirst(req, SHELL, 6000, "index.html"));
   else if (url.pathname.includes("/data/")) e.respondWith(networkFirst(req, DATA, 8000));
-  else if (/(^|\.)tile\.openstreetmap\.org$/.test(url.hostname)) e.respondWith(tile(req));
+  else if (TILE_HOSTS.test(url.hostname)) e.respondWith(tile(req, e));
   else if (url.origin === self.location.origin) e.respondWith(staleWhileRevalidate(req));
 });
 
@@ -87,17 +88,17 @@ async function markSaved(res) {
   return new Response(await res.blob(), { status: res.status, statusText: res.statusText, headers });
 }
 
-async function tile(req) {
+// A tile is shown as soon as it arrives and saved in the background. The saved tiles are tidied
+// every 50 new ones, not after each: listing 600 saved tiles per tile slowed zooming down.
+let saved = 0;
+async function tile(req, e) {
   const cache = await caches.open(TILES);
   const hit = await cache.match(req.url);
   const age = hit ? Date.now() - Date.parse(hit.headers.get("date") || 0) : Infinity;
   if (hit && age < TILE_MAX_AGE) return hit;
   try {
     const res = await fetch(req);
-    if (saveable(res)) {
-      await cache.put(req.url, res.clone());
-      trim(cache);
-    }
+    if (saveable(res)) e.waitUntil(cache.put(req.url, res.clone()).then(() => (++saved % 50 ? null : trim(cache))));
     return res;
   } catch (err) {
     return hit || Response.error();                     // offline: an old tile beats a blank one
