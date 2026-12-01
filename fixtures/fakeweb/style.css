@@ -178,7 +178,7 @@ details.tips li { margin: 3px 0; }
 
 /* Drawing an area: the map stops panning and takes the finger or mouse as a pen. */
 .leaflet-container.drawing, .leaflet-container.drawing * { cursor: crosshair !important; touch-action: none !important; }
-#panel input[type="text"], #panel input:not([type]) {
+#panel input[type="text"], #panel input:not([type]), #panel input[type="date"], #panel input[type="number"] {
   width: 100%; min-height: 46px; padding: 0 12px; font: 16px var(--sans); color: var(--text);
   background: var(--paper); border: 1px solid #cfcdb8; border-radius: 2px; box-sizing: border-box;
 }
@@ -198,9 +198,10 @@ details.tips li { margin: 3px 0; }
 table.harvest { border-collapse: collapse; width: 100%; font-size: 14px; margin: 6px 0 8px; }
 table.harvest th { text-align: left; font-weight: 600; color: #6b6a55; padding: 4px 6px 4px 0; border-bottom: 1px solid #cfcdb8; }
 table.harvest td { padding: 5px 6px 5px 0; vertical-align: top; border-bottom: 1px solid #e6e4d2; }
-table.harvest .verdict { font-weight: 600; }
-table.harvest .v-seen { color: #264227; }
-table.harvest .v-notseen { color: #b4451f; }
+.verdict { font-weight: 600; }
+p.verdict { margin: 6px 0 2px; }
+.v-seen { color: #264227; }
+.v-notseen { color: #b4451f; }
 
 /* The Prosopis layer slider (app.js seeThrough), from zoom 12 */
 .map-btn.see { display: flex; align-items: center; gap: 8px; padding: 6px 10px; font-weight: 600; }

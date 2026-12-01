@@ -163,6 +163,8 @@
     height: null,                      // tree-height estimate for the area shown
     history: null,                     // Landsat history summary for the area shown
     hjob: VIEW ? null : store.get("hjob", null),   // the height estimate running, if any
+    vjob: VIEW ? null : store.get("vjob", null),   // the harvest being scanned, if any
+    hform: null,                                   // the harvest form while it's being filled in
     hmode: store.get("hmode", "cloud"),
   };
 
@@ -536,7 +538,10 @@
       el.addEventListener("pointermove", onDrawMove, true);
       el.addEventListener("pointerup", onDrawUp, true);
       el.addEventListener("pointercancel", onDrawUp, true);
-      document.addEventListener("keydown", (e) => { if (e.key === "Escape" && drawing) stopDrawing(); });
+      document.addEventListener("keydown", (e) => {
+        if (e.key === "Escape" && drawing) stopDrawing();
+        if (e.key === "Enter" && drawing && corners.length >= 3) { e.preventDefault(); closeDrawing(corners.slice()); }
+      });
     }
     hintEl = L.DomUtil.create("div", "hint", map.getContainer());
 
@@ -871,7 +876,7 @@
         fillColor: STATUS_COLOUR[a.status] || "#8c8d89", fillOpacity: a.scans?.length ? 0.16 : 0.05,
       }).on("click", () => { if (!drawing) selectFrame(a.id); }).addTo(frameLayer);
     }
-    if (drawing) hint("Press and drag around the area, then let go");
+    if (drawing) hint(corners.length ? (corners.length < 3 ? "Click the next corner" : "Click the first corner to finish") : DRAW_HINT);
   }
 
   function onMapClick(e) {
@@ -1026,6 +1031,18 @@
     if (hj) {
       h += sec("hjob", "Tree height in progress", `<ul class="recent"><li><button data-act="open" data-f="${esc(hj.frame)}">
         <span>${esc(frameName(hj.frame))}</span><span>${hj.phase === "paused" ? "paused" : `${heightPct(hj)}%`}</span></button></li></ul>`);
+    }
+    const vj = state.vjob;
+    if (vj) {
+      h += sec("vjob", "Harvest in progress", `<ul class="recent"><li><button data-act="open" data-f="${esc(vj.frame)}">
+        <span>${esc(frameName(vj.frame))}</span><span>${vj.phase === "failed" ? "stopped" : "scanning"}</span></button></li></ul>`);
+    }
+    const harvested = Object.entries(state.index?.areas || {}).filter(([, a]) => a.harvest);
+    if (harvested.length) {
+      h += sec("harvested", "Harvested areas", `<ul class="recent">${harvested.map(([id, a]) =>
+        `<li><button data-act="open" data-f="${esc(id)}"><span>${esc(frameName(id))}</span>
+          <span>${a.harvest.cleared ? esc(monthName(a.harvest.cleared.slice(0, 7))) : ""}</span></button></li>`).join("")}</ul>`,
+        `${harvested.length}`);
     }
     if (recent.length) {
       h += sec("recent", "Opened recently · work offline", `<ul class="recent">${recent.map((r) =>
@@ -1312,6 +1329,12 @@
       else if (act === "hcancel") cancelHeight();
       else if (act === "lidar") showLidar(true, el.dataset.id);
       else if (act === "hcompare") selectFrame(state.sel.frame, Number(el.dataset.after), Number(el.dataset.before));
+      else if (act === "harvest") startHarvest();
+      else if (act === "unharvest") startHarvest(0);
+      else if (act === "hretry" && state.vjob) {
+        Object.assign(state.vjob, { id: uuid(), phase: "sending", error: null, sentAt: null });
+        saveVjob(); render(); driveHarvest();
+      } else if (act === "hdismiss") { state.vjob = null; saveVjob(); render(); }
     });
     body.addEventListener("change", (e) => {
       const act = e.target.dataset.act, v = parseSeason(e.target.value);
@@ -1322,6 +1345,12 @@
         state.sel.compare = v;
         saveSelection();
         loadSelection();
+      }
+    });
+    body.addEventListener("input", (e) => {                  // the harvest form survives the panel refreshing
+      const act = e.target.dataset.act;
+      if ((act === "hdate" || act === "hfollow") && state.sel) {
+        state.hform = { ...(state.hform?.frame === state.sel.frame ? state.hform : { frame: state.sel.frame }), [act]: e.target.value };
       }
     });
     body.addEventListener("toggle", (e) => {                 // "toggle" doesn't bubble: caught on the way down
@@ -1337,12 +1366,12 @@
   }
 
   // ------------------------------------------------------------ 8b. the API
-  // Scan, tree-height and progress requests go to the Cloudflare functions (functions/api/), which
+  // Scan, tree-height, harvest and progress requests go to the Cloudflare functions (functions/api/), which
   // hold the GitHub token. A website copy built with a scan token (tools/build_site.py) has
   // API_URL "github": the page asks GitHub itself, with the token from data/api.json, which is
   // encrypted with the map password like every data file. Same requests, same answers.
   const DIRECT = C.API_URL === "github";
-  const JOBS = { scan: "scan.yml", height: "height.yml", landsat: "landsat.yml", area: "area.yml" };
+  const JOBS = { scan: "scan.yml", height: "height.yml", landsat: "landsat.yml", area: "area.yml", harvest: "harvest.yml" };
   let ghKey = null;
 
   function api(path, opts = {}) {
@@ -1361,11 +1390,13 @@
       return r.status === 204 ? {} : r.json();
     };
     const [route, query] = path.split("?");
-    if (method === "POST") {                              // as functions/api/scan.js and height.js
+    if (method === "POST") {                              // as functions/api/scan.js, height.js and harvest.js
       const b = JSON.parse(body), id = b.request_id;
       const area = b.area && { area_id: b.area.id, polygon: b.area.polygon.map(([la, lo]) => `${la.toFixed(5)},${lo.toFixed(5)}`).join(";"),
         area_name: String(b.area.name || "").replace(/[^\p{L}\p{N} .,'()-]/gu, "").trim().slice(0, 60) };
-      const [job, inputs] = route === "/height"
+      const [job, inputs] = route === "/harvest"
+        ? ["harvest", { ...area, cleared: String(b.cleared), followups: String(b.followups), request_id: id }]
+        : route === "/height"
         ? (area ? ["area", { task: "height", ...area, season: "", request_id: id }] : ["height", { frame: b.frame, request_id: id }])
         : area ? ["area", { task: "scan", ...area, season: String(b.season), request_id: id }]
         : b.sensor === "landsat" ? ["landsat", { frame: b.frame, request_id: id }]
@@ -1623,7 +1654,7 @@
   // data/areas/<id>/harvest.json, made by mapping/harvest.py.
   const CLEARED_COLOUR = "#b4451f";
   const VERDICT = { "seen": "Cleared on the map", "not seen": "Not seen yet", "little before": "Little Prosopis before",
-    "can't tell": "Can't tell", "too small": "Too small to see" };
+    "can't tell": "Can't tell", "too small": "Too small to see", "waiting": "Waiting for the next season" };
   const pct = (x) => (x == null ? "–" : `${Math.round(100 * x)}%`);
 
   async function loadHarvest(id) {
@@ -1636,9 +1667,135 @@
     return saved;
   }
 
+  // The harvest option (.github/workflows/harvest.yml). Marked on a drawn area, the drawing is the cleared ground:
+  // the season before the clearing and the follow-ups set here are scanned, each as it comes out (checked monthly),
+  // so the before and after keeps updating by itself. The crews' records, when they come, show under Cleared ground.
+  const HARVEST_FOLLOWUPS = 3;                         // as harvest.followups in config/prosopis.yaml
+  const isoDay = (ms) => new Date(ms).toISOString().slice(0, 10);
+  const lastDay = () => isoDay(Date.now() + 730 * 864e5);   // a planned clearing: up to two years ahead
+  const saveVjob = () => store.set("vjob", state.vjob);
+  let vTimer = null;
+
   function harvestBlock(s) {
-    if (!state.harvest || state.harvest.area !== s.frame) return "";
-    return state.harvest.entries.map(harvestEntry).join("");
+    const entries = state.harvest?.area === s.frame ? state.harvest.entries : [];
+    const mine = entries.find((e) => e.source === "dashboard");
+    const field = entries.filter((e) => e !== mine).map(harvestEntry).join("");
+    if (!isArea(s.frame)) return VIEW ? "" : `<p class="small">Harvesting here? Draw around the ground to be cleared, then mark it harvested.</p>`;
+    const j = state.vjob?.frame === s.frame ? state.vjob : null, c = mine?.clearings[0];
+    if (VIEW && !c) return field;
+    return sec("harvest", "Harvest", markedHarvest(s, mine, j), j ? "scanning" : c ? VERDICT[c.verdict] || c.verdict : "") + field;
+  }
+
+  function markedHarvest(s, hv, j) {
+    const c = hv?.clearings[0];
+    let out = "";
+    if (c) {
+      const b = c.sentinel2[c.before], last = [...c.after].reverse().find((y) => c.sentinel2[y]?.cells);
+      const a = last ? c.sentinel2[last] : null;
+      out += `<p class="small">${c.date_cleared > isoDay(Date.now()) ? "Clearing planned for" : "Cleared"} ${esc(day(c.date_cleared))}.
+        Prosopis on the drawn ground, as a share of its ${fmt(c.ha)} ha:</p>
+        <dl class="figures"><dt>Before, ${c.before} season</dt><dd>${pct(b?.cells ? b.prosopis : null)}</dd>
+        <dt>After, ${last ? `${last} season` : "none yet"}</dt><dd>${pct(a?.prosopis)}</dd></dl>
+        <p class="verdict v-${c.verdict.replace(/\W/g, "")}">${esc(VERDICT[c.verdict] || c.verdict)}${c.landsat_verdict && c.verdict !== "waiting"
+          ? `<span class="small"> · ${c.landsat_verdict === c.verdict ? "Landsat agrees" : `Landsat: ${esc(VERDICT[c.landsat_verdict] || c.landsat_verdict)}`}</span>` : ""}</p>
+        <p class="small">${followLine(c, hv)}</p>`;
+      if (last && hv.seasons_scanned.includes(c.before)) {
+        out += `<button class="link" data-act="hcompare" data-before="${c.before}" data-after="${last}">Show ${c.before} against ${last} on the map</button>`;
+      }
+    }
+    if (j) return out + harvestProgress(j);
+    if (VIEW) return out;
+    if (DEMO) return out + `<p class="small">Harvests run on the server, so this demo can't run one.</p>`;
+    const f = state.hform?.frame === s.frame ? state.hform : {};
+    out += `${c ? "" : `<p class="small">Only assessing? Nothing more to do: the scan stays. Harvesting this ground? Mark it,
+        and the map scans it again every season after the clearing, by itself, until the follow-ups you set are in.</p>`}
+      <label for="hdate">Clearing finished</label>
+      <input id="hdate" type="date" data-act="hdate" min="2017-01-01" max="${lastDay()}" value="${esc(f.hdate || c?.date_cleared || isoDay(Date.now()))}">
+      <p class="small">Not done yet? Put the day it should finish, and change it later.</p>
+      <label for="hfollow">Follow-up scans (one a year)</label>
+      <input id="hfollow" type="number" data-act="hfollow" min="1" max="10" value="${esc(f.hfollow || hv?.followups || HARVEST_FOLLOWUPS)}">
+      <button class="btn ghost" data-act="harvest" ${areaInfo(s.frame)?.box_ha > C.AREA_MAX_HA ? "disabled" : ""}>${c ? "Save changes" : "Mark as harvested"}</button>
+      ${c ? `<button class="link" data-act="unharvest">Remove the harvest mark</button>` : ""}`;
+    return out;
+  }
+
+  // How far the follow-ups have got and when the next comes: a season can be scanned from the month in next_update.
+  function followLine(c, hv) {
+    const n = hv.followups, done = c.after.length, next = Number(c.date_cleared.slice(0, 4)) + 1 + done;
+    const idx = state.index || {}, from = (y) => (idx.next_update ? ` (from ${monthName(`${y}${idx.next_update.slice(4)}`)})` : "");
+    if (idx.latest_season && c.before > idx.latest_season) {
+      return `The ${c.before} season, before the clearing, comes in by itself once it's out${from(c.before)}; then ${n} follow-up${n === 1 ? "" : "s"}.`;
+    }
+    if (done >= n) return `All ${n} follow-up scan${n === 1 ? " is" : "s are"} in.${VIEW ? "" : " Raise the number to keep watching."}`;
+    return `Follow-up scans: ${done} of ${n}. The ${next} season comes in by itself once it's out${from(next)}.`;
+  }
+
+  function harvestProgress(j) {
+    const pctDone = j.phase === "publishing" ? 95 : Math.round(100 * (j.done || 0) / (j.total || 1));
+    const say = { sending: "Saved. Sending it to the server…", waiting: "Waiting for a server…",
+      running: `On the server: ${j.step || "working"}`, publishing: "Publishing the result…",
+      failed: `Stopped: ${j.error || "the server run didn't finish"}` }[j.phase] || "Working…";
+    return `<div class="progress" role="progressbar" aria-label="Harvest scans" aria-valuemin="0" aria-valuemax="100"
+        aria-valuenow="${pctDone}"><span style="width:${pctDone}%"></span></div>
+      <p class="small">${esc(say)}${j.phase === "failed" ? "" : j.followups
+        ? " Each season takes a few minutes. You can close this page; the result will be here when you come back." : ""}
+        ${j.error && j.phase !== "failed" ? esc(j.error) : ""}</p>
+      ${j.phase === "failed" ? `<p class="actions"><button class="link" data-act="hretry">Try again</button>
+        <button class="link" data-act="hdismiss">Dismiss</button></p>` : ""}`;
+  }
+
+  // followups 0 takes the mark away (the scans stay).
+  function startHarvest(n) {
+    const id = state.sel.frame, c = state.harvest?.area === id
+      ? state.harvest.entries.find((e) => e.source === "dashboard")?.clearings[0] : null;
+    const cleared = n === 0 ? c?.date_cleared : $("hdate")?.value, followups = n ?? Number($("hfollow")?.value);
+    if (state.vjob) return toast("A harvest is already being scanned. It will be here when it's done.");
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(cleared || "") || cleared < "2017-01-01" || cleared > lastDay()) {
+      return toast("Pick the day the clearing finished, from 2017 on.");
+    }
+    if (!Number.isInteger(followups) || followups < (n === 0 ? 0 : 1) || followups > 10) return toast("Follow-up scans: 1 to 10.");
+    state.vjob = { id: uuid(), frame: id, cleared, followups, at: new Date().toISOString(), phase: "sending" };
+    state.hform = null;
+    saveVjob();
+    render();
+    driveHarvest();
+  }
+
+  async function driveHarvest() {
+    clearTimeout(vTimer);
+    const j = state.vjob;
+    if (!j || j.phase === "failed") return;
+    try {
+      if (j.phase === "sending") {
+        await api("/harvest", { method: "POST", tries: 2, timeout: 15000, body: JSON.stringify(
+          { area: areaPayload(j.frame), cleared: j.cleared, followups: j.followups, request_id: j.id }) });
+        j.sentAt = new Date().toISOString();
+        j.phase = "waiting";
+      }
+      const p = await api(`/progress?job=harvest&request_id=${encodeURIComponent(j.id)}`, { tries: 1 });
+      Object.assign(j, { done: p.done, total: p.total, step: p.step, error: null });
+      j.phase = { waiting: "waiting", running: "running", done: "publishing", failed: "failed" }[p.state] || j.phase;
+      if (j.phase === "publishing") {                // pushed; the site shows the new file a minute or two later
+        const h = await fetchJSON(`${C.DATA_URL}areas/${j.frame}/harvest.json?t=${Date.now()}`, { tries: 1 }).catch(() => null);
+        const mine = h?.entries?.find((e) => e.source === "dashboard");
+        if (h && (j.followups ? mine?.request_id === j.id : !mine)) return finishHarvest(j, h);
+      }
+    } catch (e) {
+      j.error = e instanceof SignedOut ? "Sign in again to carry on." : e.say || "Can't reach the server right now; trying again.";
+    }
+    if (state.vjob !== j) return;
+    saveVjob();
+    if (state.sel?.frame === j.frame || !state.sel) render();
+    if (j.phase !== "failed") vTimer = setTimeout(driveHarvest, 15000);
+  }
+
+  function finishHarvest(j, h) {
+    state.vjob = null;
+    saveVjob();
+    store.set(`harvest:${j.frame}`, h);
+    if (state.sel?.frame === j.frame) { state.harvest = h; drawSelection(); }
+    toast(j.followups ? `Harvest scanned: ${frameName(j.frame)}` : `Harvest mark removed: ${frameName(j.frame)}`);
+    loadIndex();                                     // the new seasons, and the area marked harvested
   }
 
   function harvestEntry(hv) {
@@ -2024,9 +2181,12 @@
   }
 
   // ---------------------------------------------------------- drawing an area
-  // "Draw an area": press and drag around a place (one finger on a phone), let go, and the loop closes.
-  // The outline is simplified on screen, kept on the phone, and opened like a frame.
-  let drawing = false, drawPts = [], drawLine = null, drawPointer = null, drewAt = 0;
+  // "Draw an area", two ways: press and drag round a place and let go (a finger on a phone), or click
+  // its corners one by one and click the first one again (or the last one twice, or press Enter) to
+  // close it: easier on a laptop's trackpad. The outline is simplified on screen, kept on the phone,
+  // and opened like a frame.
+  let drawing = false, drawPts = [], drawLine = null, drawPointer = null, drewAt = 0, corners = [], downAt = null, moved = 0;
+  const DRAW_HINT = "Drag around the area, or click its corners";
 
   function startDrawing() {
     if (VIEW) return;
@@ -2035,21 +2195,28 @@
     map.dragging.disable();
     map.boxZoom.disable();
     map.getContainer().classList.add("drawing");
-    if (drawBtn) drawBtn.textContent = "Cancel drawing";
-    hint("Press and drag around the area, then let go");
+    if (drawBtn) { drawBtn.textContent = "Cancel drawing"; drawBtn.classList.add("on"); }
+    hint(DRAW_HINT);
     if (map.getZoom() < C.MIN_FRAME_ZOOM - 1) toast("Zoom in closer first, so the outline follows the ground you mean.", 5000);
   }
 
   function stopDrawing() {
     drawing = false;
     drawPts = [];
+    corners = [];
     drawPointer = null;
     if (drawLine) { map.removeLayer(drawLine); drawLine = null; }
     map.dragging.enable();
     map.boxZoom.enable();
     map.getContainer().classList.remove("drawing");
-    if (drawBtn) drawBtn.textContent = "Draw an area";
+    if (drawBtn) { drawBtn.textContent = "Draw an area"; drawBtn.classList.remove("on"); }
     drawFrames();
+  }
+
+  function closeDrawing(pts) {
+    drewAt = Date.now();                                 // so the click that ends it doesn't also open a square
+    stopDrawing();
+    finishDrawing(pts);
   }
 
   function onDrawDown(e) {
@@ -2057,14 +2224,22 @@
     e.preventDefault();
     drawPointer = e.pointerId;
     try { map.getContainer().setPointerCapture(e.pointerId); } catch (err) { /* older browsers */ }
+    downAt = map.mouseEventToContainerPoint(e);
+    moved = 0;
     drawPts = [map.mouseEventToLatLng(e)];
-    drawLine = L.polyline(drawPts, { color: "#b4451f", weight: 3, interactive: false }).addTo(map);
+    if (!drawLine) drawLine = L.polyline(corners.length ? corners : drawPts, { color: "#b4451f", weight: 3, interactive: false }).addTo(map);
   }
 
   function onDrawMove(e) {
-    if (!drawing || e.pointerId !== drawPointer || !drawLine) return;
-    e.preventDefault();
+    if (!drawing || !drawLine) return;
     const ll = map.mouseEventToLatLng(e);
+    if (e.pointerId !== drawPointer) {                   // not pressed: the next side follows the pointer
+      if (corners.length) drawLine.setLatLngs([...corners, ll]);
+      return;
+    }
+    e.preventDefault();
+    moved = Math.max(moved, map.mouseEventToContainerPoint(e).distanceTo(downAt));
+    if (corners.length) return;                          // clicking corners: a wobble while pressed isn't a stroke
     if (map.latLngToContainerPoint(drawPts[drawPts.length - 1]).distanceTo(map.latLngToContainerPoint(ll)) < 3) return;
     drawPts.push(ll);
     drawLine.addLatLng(ll);
@@ -2073,14 +2248,19 @@
   function onDrawUp(e) {
     if (!drawing || e.pointerId !== drawPointer) return;
     e.preventDefault();
-    const pts = drawPts.slice();
+    drawPointer = null;
+    const up = map.mouseEventToContainerPoint(e), ll = map.mouseEventToLatLng(e);
+    if (!corners.length && moved > 8 && drawPts.length >= 4) return closeDrawing(drawPts.slice());   // a loop
+    const near = (c) => map.latLngToContainerPoint(c).distanceTo(up) < 14;
+    if (corners.length >= 3 && (near(corners[0]) || near(corners[corners.length - 1]))) return closeDrawing(corners.slice());
+    corners.push(ll);                                    // a click: one more corner
+    drawLine.setLatLngs(corners);
     drewAt = Date.now();
-    stopDrawing();
-    finishDrawing(pts);
+    hint(corners.length < 3 ? "Click the next corner" : "Click the first corner to finish");
   }
 
   function finishDrawing(latlngs) {
-    if (latlngs.length < 4) return toast("Draw a loop around the area: press, drag all the way round, and let go.", 5000);
+    if (latlngs.length < 3) return toast("Drag all the way round the area, or click at least three of its corners.", 5000);
     const px = latlngs.map((ll) => map.latLngToLayerPoint(ll));
     let simple = px;
     for (let tol = 2; ; tol *= 1.6) {                  // simplify on screen, to at most 150 corners
@@ -2268,10 +2448,11 @@
       schedulePoll(3000);
       setInterval(() => { if (state.outbox.some((j) => !j.sent)) flushOutbox(); }, 30000);
       resumeHeightOnStart();
+      if (state.vjob) driveHarvest();
       setInterval(() => { if (state.hjob?.phase === "offline" && navigator.onLine) driveHeight(); }, 30000);
     }
 
-    window.addEventListener("online", () => { setNet("online"); flushOutbox(); loadIndex(); if (state.hjob?.phase === "offline") driveHeight(); });
+    window.addEventListener("online", () => { setNet("online"); flushOutbox(); loadIndex(); if (state.hjob?.phase === "offline") driveHeight(); if (state.vjob) driveHarvest(); });
     window.addEventListener("offline", () => { setNet("offline"); render(); });
     document.addEventListener("visibilitychange", () => { if (!document.hidden && state.outbox.length) pollOnce(); });
     window.addEventListener("hashchange", () => {
