@@ -1093,6 +1093,7 @@
     const fresh = freshness(s.frame, sc);
     if (fresh) h += `<p class="small">${esc(fresh)}</p>`;
     if (sc?.grid) h += state.change ? changeFigures(state.change) : densityFigures(sc);
+    if (sc?.grid?.codes) h += `<button class="btn ghost" data-act="model">See it as a model</button>`;
 
     if (!VIEW || scanned.length || landsat.length) {
       h += `<label for="season">Season</label>
@@ -1329,6 +1330,7 @@
       else if (act === "hcancel") cancelHeight();
       else if (act === "lidar") showLidar(true, el.dataset.id);
       else if (act === "hcompare") selectFrame(state.sel.frame, Number(el.dataset.after), Number(el.dataset.before));
+      else if (act === "model") openModel(el);
       else if (act === "harvest") startHarvest();
       else if (act === "unharvest") startHarvest(0);
       else if (act === "hretry" && state.vjob) {
@@ -1646,6 +1648,40 @@
         <option value="device" ${state.hmode === "device" ? "selected" : ""}>This device (about 11 MB, can pause)</option>
       </select>` : ""}
       <button class="btn ghost" data-act="height">Estimate tree height</button>`;
+  }
+
+
+  // "See it as a model": the scan as a small low-poly diorama, with the numbers in plain words (model.js, loaded
+  // the first time it's asked for). Heights come from the tree-height estimate when there is one.
+  let modelJs = null;
+  async function openModel(btn) {
+    const s = state.sel, sc = state.scan, g = sc?.grid;
+    if (!g?.codes) return;
+    modelJs ||= new Promise((ok, no) => {
+      const el = Object.assign(document.createElement("script"), { src: "model.js", onload: ok });
+      el.onerror = () => { modelJs = null; no(new Error("model.js")); };
+      document.head.appendChild(el);
+    });
+    try { await modelJs; } catch (e) { return toast("Couldn't load the model. Check the connection and try again."); }
+    const ch = state.change, cmp = ch && state.compare?.grid?.codes?.length === g.codes.length ? state.compare : null;
+    const [older, newer] = !cmp ? [null, sc] : cmp.season <= sc.season ? [cmp, sc] : [sc, cmp];   // compared: before, after
+    const past = isLandsat(keyOf(newer)) || (older && isLandsat(keyOf(older)));
+    const h = past ? null : state.height;                  // today's heights don't belong on a 1990s map
+    const rows = g.rows || g.n, cols = g.cols || g.n, hg = h?.grid, st = statusOf(newer);
+    window.RizikiModel.open({
+      id: s.frame, title: frameName(s.frame), season: seasonLabel(keyOf(newer)), cellHa: newer.cell_ha,
+      grid: { rows, cols, codes: newer.grid.codes, bounds: g.bounds ? { s: g.bounds[0], w: g.bounds[1], n: g.bounds[2], e: g.bounds[3] }
+        : placeBounds(s.frame) },
+      height: hg && (hg.rows || hg.n) === rows && (hg.cols || hg.n) === cols ? { tree_m: hg.tree_m, cover: hg.cover } : null,
+      heightDates: h ? photoDates(h) : null, heightTypical: h ? heightSummary(h, newer).typical : null,
+      lidar: lidarCheck(), mae: h?.accuracy?.mae_m || HEIGHT_MAE,
+      stats: { area_ha: newer.area_ha, density_ha: newer.density_ha },
+      status: { label: STATUS[st.code]?.label, say: STATUS[st.code]?.say, reasons: st.reasons }, opener: btn,
+      history: !!past,
+      before: older && { codes: older.grid.codes, season: seasonLabel(keyOf(older)),
+                         stats: { area_ha: older.area_ha, density_ha: older.density_ha } },
+      change: older && { codes: ch.codes, ha: ch.ha, older: ch.older, newer: ch.newer, mixed: ch.mixed },
+    });
   }
 
 

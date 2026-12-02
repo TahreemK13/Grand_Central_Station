@@ -10,7 +10,7 @@
  * Bump VERSION whenever you change any file in FILES, so phones pick it up.
  * (tools/build_site.py stamps it with a hash of those files, so a built copy needs no bump.)
  */
-const VERSION = "v10-d1af0e24";
+const VERSION = "v12-5dfe4999";
 const SHELL = "riziki-shell-" + VERSION;
 const DATA = "riziki-data";
 const TILES = "riziki-tiles";
@@ -18,7 +18,7 @@ const MAX_TILES = 600;
 const TILE_MAX_AGE = 7 * 24 * 3600 * 1000;
 
 const FILES = [
-  "./", "index.html", "style.css", "config.js", "app.js", "height.js", "lock.js", "manifest.webmanifest", "icon.svg", "icon-192.png",
+  "./", "index.html", "style.css", "config.js", "app.js", "height.js", "lock.js", "model.js", "manifest.webmanifest", "icon.svg", "icon-192.png",
   "vendor/leaflet/leaflet.js", "vendor/leaflet/leaflet.css",
   "vendor/leaflet/images/layers.png", "vendor/leaflet/images/layers-2x.png",
   "vendor/leaflet/images/marker-icon.png", "vendor/leaflet/images/marker-icon-2x.png",
@@ -49,7 +49,7 @@ self.addEventListener("fetch", (e) => {
   if (url.origin === self.location.origin && url.pathname.includes("/api/")) return;
   if (req.mode === "navigate") e.respondWith(networkFirst(req, SHELL, 6000, "index.html"));
   else if (url.pathname.includes("/data/")) e.respondWith(networkFirst(req, DATA, 8000));
-  else if (TILE_HOSTS.test(url.hostname)) e.respondWith(tile(req, e));
+  else if (TILE_HOSTS.test(url.hostname) || url.pathname.startsWith("/elevation-tiles-prod/")) e.respondWith(tile(req, e));
   else if (url.origin === self.location.origin) e.respondWith(staleWhileRevalidate(req));
 });
 
